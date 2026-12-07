@@ -314,6 +314,12 @@ class PreviewService:
                 return cached
             # the other fetch ended without storing it (it failed, or pictures are not kept): try for ourselves
         try:
+            # A fetch that finished between the look in the cache above and taking the slot left no trace in ``_inflight``
+            # but did store the picture: look again now that no other fetch of it can start, so the drive is not read twice.
+            cached = self.peek(item)
+            if cached is not None:
+                self.stats.add(hits=1)
+                return cached
             with self._slot(item, background):
                 cancel.check()
                 try:

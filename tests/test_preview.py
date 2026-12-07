@@ -316,6 +316,29 @@ def test_a_photo_on_a_slow_drive_costs_kilobytes_the_first_time_and_nothing_afte
     service.close()
 
 
+def test_a_picture_another_fetch_stored_just_before_this_one_started_is_not_read_again(tmp_path: Path, dirs: AppDirs,
+                                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """The window and the background fetch want the same picture: the other one finishes between this fetch's look in the
+    cache and the moment it starts, so neither the cache nor the list of fetches under way showed it. The drive is still not
+    read a second time."""
+    photo_with_exif_thumbnail(tmp_path / "d" / "IMG_1.jpg", padding=400_000)
+    backend = CountingBackend()
+    service = PreviewService(dirs)
+    item = item_for(backend, tmp_path / "d" / "IMG_1.jpg")
+    service.get(item)  # the other fetch: done and stored
+    reads, real_peek = backend.reads, service.peek
+    looks = {"n": 0}
+
+    def late_peek(it: PreviewItem):  # type: ignore[no-untyped-def]
+        looks["n"] += 1
+        return None if looks["n"] == 1 else real_peek(it)  # the first look happened before the other fetch stored it
+
+    monkeypatch.setattr(service, "peek", late_peek)
+    again = service.get(item)
+    assert again.from_cache and backend.reads == reads and service.stats.fetched == 1
+    service.close()
+
+
 def test_a_picture_without_a_preview_is_not_downloaded_unless_small_asked_or_allowed(tmp_path: Path, dirs: AppDirs) -> None:
     big = tmp_path / "d" / "big.png"
     big.parent.mkdir(parents=True)

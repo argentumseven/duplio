@@ -275,15 +275,20 @@ class Thumbnailer:
                 continue
             image = None
             if ppm is not None:
-                image = self._make_image(ppm[0])
+                have = self._images.get(req.cache_key)
+                if have is not None:
+                    # The same picture was asked for twice and the first answer is already an image: keep that one. A new image
+                    # in its place would delete it, and every card already showing it would go blank.
+                    image = have[0]
+                    self._images.move_to_end(req.cache_key)
+                else:
+                    image = self._make_image(ppm[0])
+                    if image is not None:
+                        cost = ppm[1] * ppm[2] * 4 + 512  # Tk keeps four bytes per pixel
+                        self._images[req.cache_key] = (image, cost)
+                        self._image_bytes += cost
+                        self._evict()
                 if image is not None:
-                    cost = ppm[1] * ppm[2] * 4 + 512  # Tk keeps four bytes per pixel
-                    old = self._images.pop(req.cache_key, None)
-                    if old is not None:
-                        self._image_bytes -= old[1]
-                    self._images[req.cache_key] = (image, cost)
-                    self._image_bytes += cost
-                    self._evict()
                     self._reasons.pop(req.tile.picture_key, None)
             if image is None:
                 self._reasons[req.tile.picture_key] = reason or "no picture"

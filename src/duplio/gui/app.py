@@ -24,7 +24,7 @@ from duplio.gui.prefetch import FolderPrefetcher
 from duplio.gui.state import GuiState
 from duplio.gui.style import PALETTE, Fonts
 from duplio.gui.thumbs import Thumbnailer
-from duplio.gui.widgets import FlowFrame, Tooltip, autowrap, bind_to
+from duplio.gui.widgets import FlowFrame, Tooltip, VirtualList, autowrap, bind_to
 from duplio.hashing.cache import HashCache, NullCache
 from duplio.preview.service import PreviewService
 from duplio.util.appdirs import AppDirs, get_app_dirs
@@ -134,8 +134,23 @@ class Page(tk.Frame):
     def on_hide(self) -> None:
         """Called when another page is brought to the front."""
 
+    buffers_stale = False  # a buffer was emptied while this page was out of sight: tell it when it is shown again
+
     def buffers_changed(self) -> None:
-        """Called when the memory or the disk buffer was emptied, so a page that shows how many pictures there are can say so."""
+        """Called when the memory or the disk buffer was emptied, so a page that shows how many pictures there are can say so.
+
+        Emptying the memory buffer also takes away the images of the pictures on screen (Tk blanks a picture whose image is
+        gone), so every list on the page is drawn again: its pictures come back from the disk buffer or their drive."""
+        redraw_lists(self)
+
+
+def redraw_lists(widget: tk.Misc) -> None:
+    """Draw every list inside ``widget`` again (only the rows on screen are drawn)."""
+    for child in widget.winfo_children():
+        if isinstance(child, VirtualList):
+            child.redraw_all()
+        else:
+            redraw_lists(child)
 
 
 NAV = (  # (page, shortcut number or "", name)
@@ -295,9 +310,7 @@ class DuplioWindow(tk.Tk):
             return
         ctx.prefetcher.reset()  # what it had filled is gone; it does not start again by itself
         removed = ctx.thumbs.clear_memory()
-        page = self.pages.get(self.current)
-        if page is not None:
-            page.buffers_changed()
+        self._buffers_changed()
         ctx.info("Clear memory buffer", f"Emptied the memory buffer ({removed:,} pictures).", [], "ok")
 
     def clear_disk_buffer(self) -> None:
@@ -318,9 +331,7 @@ class DuplioWindow(tk.Tk):
 
         def done(removed: int) -> None:
             self._purging = False
-            page = self.pages.get(self.current)
-            if page is not None:
-                page.buffers_changed()
+            self._buffers_changed()
             ctx.info("Clear disk buffer", f"Emptied the disk buffer ({removed:,} pictures).", [], "ok")
 
         def failed(error: BaseException) -> None:
@@ -329,6 +340,15 @@ class DuplioWindow(tk.Tk):
 
         ctx.run_job("Emptying the disk buffer", lambda _progress, _cancel: ctx.previews.clear_disk(), done, on_error=failed,
                     on_cancel=lambda: setattr(self, "_purging", False))
+
+    def _buffers_changed(self) -> None:
+        """A buffer was emptied: the page on screen hears of it now, the others when they are next shown (a page out of sight
+        is not drawn, so it would only fetch pictures nobody is looking at)."""
+        for key, page in self.pages.items():
+            if key == self.current:
+                page.buffers_changed()
+            else:
+                page.buffers_stale = True
 
     def make_logo(self, scale: int, background: str) -> tk.PhotoImage | None:
         """The pixel mark, ``scale`` screen pixels per pixel, laid on ``background`` (it fades into it)."""
@@ -370,8 +390,12 @@ class DuplioWindow(tk.Tk):
             for widget in (row, item):
                 widget.configure(bg=PALETTE["sidebar_active"] if active else PALETTE["sidebar"])
             bar.configure(bg=PALETTE["primary"] if active else PALETTE["sidebar"])
-        self.set_hints(self.pages[key].hints)
-        self.pages[key].on_show()
+        page = self.pages[key]
+        self.set_hints(page.hints)
+        page.on_show()
+        if page.buffers_stale:  # a buffer was emptied while it was away: its pictures on screen may be blank
+            page.buffers_stale = False
+            page.buffers_changed()
 
     def _drain_ui_calls(self) -> None:
         try:

@@ -1482,6 +1482,45 @@ def test_the_two_buffers_are_emptied_by_two_separate_key_chords_shown_in_the_bar
     assert "purge" not in said and "only these copies are emptied" in said and "your own files" in said
 
 
+def drawn_pictures(view: Any) -> tuple[frozenset[str], int]:
+    """``(the pictures shown on the list, how many picture items are blank)``: a picture is blank when its image was taken away."""
+    canvas = view.canvas
+    alive = set(canvas.tk.splitlist(canvas.tk.call("image", "names")))
+    shown: set[str] = set()
+    blank = 0
+    for item in canvas.find_all():
+        if canvas.type(item) != "image":
+            continue
+        if canvas.itemcget(item, "image") not in alive:
+            blank += 1
+        else:
+            shown.update(tag for tag in canvas.gettags(item) if tag.startswith("img:"))
+    return frozenset(shown), blank
+
+
+def test_emptying_the_memory_buffer_draws_the_pictures_on_screen_again_on_every_page(tmp_path: Path, window: Any) -> None:
+    a, b = make_demo_folders(tmp_path)
+    dialogs = Dialogs(window.ctx)
+    page = page_for(window, "compare", a, b)
+    page.run()
+    wait(window, lambda: page.diff is not None)
+    view = page.pairs.view
+    pump(window, timeout=1.0)
+    wait(window, lambda: len(drawn_pictures(view)[0]) >= 3 and window.ctx.thumbs._outstanding == 0)
+    before = drawn_pictures(view)
+    assert before[1] == 0  # a picture asked for twice does not leave a blank behind
+    window.clear_memory_buffer()  # on the page itself
+    gc.collect()
+    assert dialogs.confirms[-1][0] == "Clear memory buffer"
+    wait(window, lambda: drawn_pictures(view) == before)  # every picture drawn again, none left blank
+    window.show("home")
+    window.clear_memory_buffer()  # while the page is out of sight: it is drawn again when it comes back
+    gc.collect()
+    window.show("compare")
+    wait(window, lambda: drawn_pictures(view) == before)
+    assert not dialogs.errors
+
+
 def _all_widgets(root: Any) -> list[Any]:
     out = [root]
     for child in root.winfo_children():
