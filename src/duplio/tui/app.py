@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
+from typing import Any
 
 from rich.text import Text
 from textual import events, work
@@ -150,7 +152,7 @@ class HomeScreen(Screen[None]):
         from duplio.tui.dedupe import SetupScreen
         from duplio.tui.tools import BackupScreen, HistoryScreen, IngestScreen, MirrorScreen
 
-        screens = {
+        screens: dict[str, Callable[[], Screen[Any]]] = {
             "dedupe": lambda: SetupScreen("dedupe"),
             "compare": lambda: SetupScreen("compare"),
             "ingest": IngestScreen,

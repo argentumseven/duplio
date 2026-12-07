@@ -133,7 +133,7 @@ def history(limit: int) -> None:
     for path in journals:
         s = summarize(path)
         state = "interrupted" if s.incomplete else ("undone" if s.count("undone") else "")
-        values = {
+        values: dict[str, Text | str] = {
             "Apply id": t(s.session), "When": t(str(s.header.get("created", ""))[:19].replace("T", " ")),
             "Action": t(s.header.get("action", "?")), "Done": str(s.count("done")), "Skipped": str(s.count("skipped")),
             "Failed": str(s.count("failed")), "Undone": str(s.count("undone")), "Freed": human_size(s.reclaimed),

@@ -382,16 +382,20 @@ class BackupScreen(_SuggestMixin, Screen[None]):
                     progress.advance(items=1)
             return repo.prune(progress=progress)
 
+        def confirmed(ok: bool | None) -> None:
+            if ok:
+                self.app.push_screen(
+                    JobScreen("Applying retention", job,
+                              summarise=lambda r: Text(f"Set aside {human_size(r.bytes)} ({r.objects:,} chunks); deleted after the grace period.",
+                                               style="green")),
+                    lambda _: self.list_snapshots(),
+                )
+
         self.app.push_screen(
             ConfirmDialog("Apply retention", f"Forget {plural(len(decision.remove), 'snapshot')}? Their data is set aside "
                           f"and deleted after a day. {len(decision.keep):,} snapshots are kept.",
                           confirm_label="Forget & prune", danger=True),
-            lambda ok: self.app.push_screen(
-                JobScreen("Applying retention", job,
-                          summarise=lambda r: Text(f"Set aside {human_size(r.bytes)} ({r.objects:,} chunks); deleted after the grace period.",
-                                           style="green")),
-                lambda _: self.list_snapshots(),
-            ) if ok else None,
+            confirmed,
         )
 
 
@@ -569,10 +573,14 @@ class IngestScreen(_SuggestMixin, Screen[None]):
 
         screen = JobScreen("Import preview" if dry_run else "Importing", job, summarise=summarise)
         if free:
+            def confirmed(ok: bool | None) -> None:
+                if ok:
+                    self.app.push_screen(screen)
+
             self.app.push_screen(
                 ConfirmDialog("Free space on the phone", "After importing, files whose content is verified in the "
                               "library will be DELETED from the phone.", confirm_label="Import and free space", danger=True),
-                lambda ok: self.app.push_screen(screen) if ok else None,
+                confirmed,
             )
         else:
             self.app.push_screen(screen)

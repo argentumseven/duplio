@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from rich import box
-from rich.console import Console, Group
+from rich.console import Console, Group, RenderableType
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -175,7 +175,7 @@ def plan_summary(console: Console, plan: Plan, *, top: int = 10) -> None:
     files = len(plan.items)
     action = plan.action
     style = "bold red" if action is ActionType.DELETE else "bold"
-    body = [
+    body: list[RenderableType] = [
         Text.assemble(("Action: ", "dim"), (action.value, style), "  ", (ACTION_HELP[action], "dim")),
         Text.assemble(
             ("Changes: ", "dim"), (plural(files, "file"), "bold"), " in ", plural(len(plan.group_ids), "group"),

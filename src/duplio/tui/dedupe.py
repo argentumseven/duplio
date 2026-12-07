@@ -307,7 +307,7 @@ class SetupScreen(Screen[None]):
 
 class ReviewScreen(Screen[None]):
     BINDINGS = [
-        Binding("space", "toggle", "Keep/remove"),
+        Binding("space", "toggle_keep", "Keep/remove"),
         Binding("k", "keep_only", "Keep only this"),
         Binding("x", "exclude_group", "Skip group"),
         Binding("r", "reapply", "Re-apply rules"),
@@ -584,13 +584,13 @@ class ReviewScreen(Screen[None]):
 
     @on(DataTable.RowSelected, "#members")
     def member_selected(self) -> None:
-        self.action_toggle()
+        self.action_toggle_keep()
 
     @on(DataTable.RowSelected, "#smembers")
     def similar_selected(self) -> None:
-        self.action_toggle()
+        self.action_toggle_keep()
 
-    def action_toggle(self) -> None:
+    def action_toggle_keep(self) -> None:
         focused = self.focused
         if isinstance(focused, DataTable) and focused.id == "smembers":
             self._toggle_similar()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from typing import Any
 
 from rich.console import Console
 from rich.progress import (
@@ -109,7 +110,7 @@ class RichProgress:
             self._items += items
             self._bytes += nbytes
             step = nbytes if self._by_bytes else items
-            fields: dict[str, object] = {"items": self._items, "nbytes": self._bytes}
+            fields: dict[str, Any] = {"items": self._items, "nbytes": self._bytes}
             now = time.monotonic()
             if detail is not None and now - self._last_detail > 0.2:
                 fields["detail"] = detail

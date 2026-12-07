@@ -52,7 +52,8 @@ def dhash(handle) -> tuple[int, int, int]:  # type: ignore[no-untyped-def]
     """``(hash, width, height)`` of an image file object."""
     from PIL import Image, ImageOps
 
-    with Image.open(handle) as img:
+    with Image.open(handle) as opened:
+        img: Image.Image = opened
         width, height = img.size
         try:
             img.draft("L", (64, 64))  # JPEG: decode at reduced scale
@@ -77,7 +78,8 @@ def dhash_thumbnail(data: bytes, orientation: int, original: tuple[int, int] | N
 
     from PIL import Image
 
-    with Image.open(io.BytesIO(data)) as img:
+    with Image.open(io.BytesIO(data)) as opened:
+        img: Image.Image = opened
         method = _ORIENTATION.get(orientation)
         if method:
             img = img.transpose(getattr(Image.Transpose, method))

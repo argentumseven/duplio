@@ -3,6 +3,7 @@ disk buffer lets its oldest go when it is full. A picture is in one tier, not bo
 
 from __future__ import annotations
 
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,7 @@ from duplio.gui.thumbs import Thumbnailer
 from duplio.preview.memory import MemoryTier
 from duplio.preview.service import PreviewItem, PreviewService
 from duplio.preview.settings import PreviewSettings
-from duplio.preview.store import StoredThumb
+from duplio.preview.store import StoredThumb, ThumbStore
 from duplio.util.appdirs import AppDirs
 from duplio.vfs.base import MediaKind
 
@@ -175,6 +176,43 @@ def test_a_temporary_buffer_is_not_filled_on_close(tmp_path: Path, dirs: AppDirs
         service.get(item)
     service.close()
     assert not (dirs.cache / "previews").exists()
+
+
+def test_a_picture_made_after_closing_leaves_no_folder_behind(tmp_path: Path, dirs: AppDirs, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The window closes while a worker is still making a picture: what it makes after the close is not written anywhere, so
+    no temporary folder is left behind and the buffer folder is not written after it was closed."""
+    items = usb_items(tmp_path, 3)
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    service = PreviewService(dirs, PreviewSettings(keep="session"))
+    service.set_memory_limit(0)  # every picture goes straight on to the disk buffer
+    service.get(items[0])
+    assert len(list(temp.iterdir())) == 1  # the temporary buffer
+    service.close()
+    assert list(temp.iterdir()) == []
+    late = service.get(items[1])  # a worker that was still busy when the window closed
+    assert late.thumb.data and not service.cached(items[1])  # it gets its picture, but it is kept nowhere
+    assert list(temp.iterdir()) == []
+
+    persistent = PreviewService(dirs)
+    persistent.set_memory_limit(0)
+    persistent.get(items[0])
+    persistent.close()
+    folder = dirs.cache / "previews"
+    files = sorted(p.name for p in folder.rglob("*"))
+    persistent.get(items[2])
+    assert sorted(p.name for p in folder.rglob("*")) == files  # nothing written after the close
+
+
+def test_a_store_handed_out_before_it_closed_writes_nothing_after(tmp_path: Path) -> None:
+    store = ThumbStore(None, max_bytes=10_000, persistent=False)
+    root = store.root
+    store.put(key(0), "d", thumb(0))
+    store.close()
+    assert not root.exists()
+    store.put(key(1), "d", thumb(1))  # a worker that held on to the store
+    assert not root.exists() and store.get(key(1)) is None and not store.has(key(1))
 
 
 def test_with_keeping_off_nothing_is_held_anywhere(tmp_path: Path, dirs: AppDirs) -> None:

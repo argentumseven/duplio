@@ -118,6 +118,8 @@ class ThumbStore:
 
     def get(self, key: str) -> StoredThumb | None:
         with self._lock:
+            if self._closed:
+                return None
             row = self._db.execute(
                 "SELECT fmt, width, height, orientation, source, original_w, original_h, bytes FROM thumbs WHERE key=?", (key,)
             ).fetchone()
@@ -138,9 +140,14 @@ class ThumbStore:
 
     def has(self, key: str) -> bool:
         with self._lock:
+            if self._closed:
+                return False
             return self._db.execute("SELECT 1 FROM thumbs WHERE key=?", (key,)).fetchone() is not None
 
     def put(self, key: str, drive: str, thumb: StoredThumb) -> None:
+        """Keep a picture. A closed store keeps nothing (a worker may still hold it while the program closes)."""
+        if self._closed:
+            return
         path = self._file(key, thumb.fmt)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f".{path.name}.{secrets.token_hex(3)}.tmp")
@@ -153,6 +160,12 @@ class ThumbStore:
         now = time.time()
         ow, oh = thumb.original if thumb.original else (None, None)
         with self._lock:
+            if self._closed:  # it closed while the file was written: take the file back (and a folder it made again)
+                with contextlib.suppress(OSError):
+                    path.unlink()
+                if self._temporary:
+                    shutil.rmtree(self.root, ignore_errors=True)
+                return
             old = self._db.execute("SELECT bytes FROM thumbs WHERE key=?", (key,)).fetchone()
             self._db.execute(
                 "INSERT OR REPLACE INTO thumbs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -295,10 +308,10 @@ class ThumbStore:
             return StoreStats(int(self._count), int(self._total), self.persistent, str(self.root))
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
         with self._lock:
+            if self._closed:
+                return
+            self._closed = True
             self._flush_touched(force=True)
             with contextlib.suppress(sqlite3.Error):
                 self._db.close()

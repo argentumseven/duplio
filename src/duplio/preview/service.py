@@ -154,6 +154,7 @@ class PreviewService:
         self._wake = threading.Condition()
         self._workers: list[threading.Thread] = []
         self._closing = False
+        self._closed = False  # the buffers are closed: none is opened again (a late worker keeps its picture to itself)
         self._listeners: list[Callable[[PreviewItem], None]] = []
         self._ffmpeg_path: str | None = None
         self._ffmpeg_for: str | None = None  # the setting the path was looked up for
@@ -189,8 +190,10 @@ class PreviewService:
         keep = self.settings.keep == "persistent" and self._dirs is not None
         return self._buffer("persistent" if keep else "session")
 
-    def _buffer(self, kind: str) -> ThumbStore:
+    def _buffer(self, kind: str) -> ThumbStore | None:
         with self._lock:
+            if self._closed:
+                return None
             store = self._stores.get(kind)
             if store is None:
                 if kind == "persistent":
@@ -522,8 +525,9 @@ class PreviewService:
         from PIL import Image, ImageOps
 
         try:
-            with Image.open(io.BytesIO(data)) as img:
-                img.draft("RGB", (want * 2, want * 2))
+            with Image.open(io.BytesIO(data)) as opened:
+                opened.draft("RGB", (want * 2, want * 2))
+                img: Image.Image = opened
                 if upright:
                     img = ImageOps.exif_transpose(img) or img
                 if img.mode in ("RGBA", "LA", "P"):
@@ -636,6 +640,7 @@ class PreviewService:
             with contextlib.suppress(Exception):
                 self.flush()  # what is only in memory is kept for next time (a temporary buffer is deleted anyway)
         with self._lock:
+            self._closed = True
             stores = list(self._stores.values())
             self._stores.clear()
         for store in stores:
