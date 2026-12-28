@@ -24,7 +24,7 @@ from duplio.gui.prefetch import FolderPrefetcher
 from duplio.gui.state import GuiState
 from duplio.gui.style import PALETTE, Fonts
 from duplio.gui.thumbs import Thumbnailer
-from duplio.gui.widgets import FlowFrame, Tooltip, VirtualList, autowrap, bind_to
+from duplio.gui.widgets import FlowFrame, Tooltip, VirtualList, attach_tooltip, autowrap, bind_to
 from duplio.hashing.cache import HashCache, NullCache
 from duplio.preview.service import PreviewService
 from duplio.util.appdirs import AppDirs, get_app_dirs
@@ -114,6 +114,7 @@ class Page(tk.Frame):
 
     title = ""
     subtitle = ""
+    about = ""  # like ``subtitle``, for a page that needs its height for something else: behind a "?" beside the title
     hints: tuple[tuple[str, str], ...] = ()  # (key, what it does) shown in the key bar while this page is open
 
     def __init__(self, master: tk.Misc, ctx: Context) -> None:
@@ -121,12 +122,24 @@ class Page(tk.Frame):
         self.ctx = ctx
         head = tk.Frame(self, bg=PALETTE["bg"])
         head.pack(fill="x", padx=28, pady=(16, 4))
-        tk.Label(head, text=self.title, font=ctx.fonts.title, bg=PALETTE["bg"], fg=PALETTE["title"], anchor="w").pack(fill="x")
+        self.title_row = tk.Frame(head, bg=PALETTE["bg"])  # (a page may put something small at its right end)
+        self.title_row.pack(fill="x")
+        tk.Label(self.title_row, text=self.title, font=ctx.fonts.title, bg=PALETTE["bg"], fg=PALETTE["title"], anchor="w").pack(side="left")
+        if self.about:
+            self.about_mark = tk.Label(self.title_row, text="?", font=ctx.fonts.bold, bg=PALETTE["panel"], fg=PALETTE["key"], padx=7, pady=1,
+                                       cursor="hand2", highlightthickness=1, highlightbackground=PALETTE["line"])
+            self.about_mark.pack(side="left", padx=(12, 0))
+            attach_tooltip(self.about_mark, ctx.tooltip, self.about)
+            bind_to(self.about_mark, "<Button-1>", self._explain)
         if self.subtitle:
             sub = tk.Label(head, text=self.subtitle, font=ctx.fonts.base, bg=PALETTE["bg"], fg=PALETTE["muted"], anchor="w",
                            justify="left", wraplength=900)
             sub.pack(fill="x", pady=(2, 0))
             autowrap(sub, margin=10, minimum=300)
+
+    def _explain(self) -> None:
+        self.ctx.tooltip.hide()
+        self.ctx.info(self.title, "What this page does", [self.about])
 
     def on_show(self) -> None:
         """Called each time the page is brought to the front."""

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import gc
 import hashlib
+import itertools
 import os
 import threading
 import time
@@ -1714,3 +1715,65 @@ def test_the_right_click_menu_offers_to_fetch_a_picture_or_a_movie(tmp_path: Pat
         asked.clear()
         offered[-1]()
         assert (tile.name, True, True) in asked and all(rest[1:] == (None, False) for rest in asked if rest[0] != tile.name)
+
+
+def test_browse_gives_its_height_to_the_pictures_and_loses_nothing_for_it(tmp_path: Path, window: Any, usb: None) -> None:
+    from duplio.gui.pages.browse import VIEWS
+    from duplio.gui.paint import BROWSE_SIZES
+
+    dialogs = Dialogs(window.ctx)
+    root = tmp_path / "pics"
+    make_pictures(root, 40)
+    window.geometry("1100x760")
+    page = open_folder(window, root)
+    wait(window, lambda: prefetch_done(window))
+    pump(window, timeout=0.5)
+    assert page.view.canvas.winfo_height() > 0.5 * window.winfo_height()  # (it was less than a third)
+    # everything is still there to see and to use, on lines of their own size
+    for widget in (page.view_box, page.size_box, page.sort_box, page.address, page.summary, page.fetch_label, page.buffer_label, page.back_button,
+                   page.up_button, page.folder_tree, page.selected_label):
+        assert widget.winfo_ismapped()
+    assert tuple(page.view_box.cget("values")) == VIEWS and list(page.size_box.cget("values")) == list(BROWSE_SIZES)
+    assert BROWSE_SIZES == {"Tiny": 72, "Small": 96, "Medium": 132, "Large": 184} and page.box == 132  # pictures are as large as ever
+    assert "40 pictures" in page.summary.cget("text") and "Memory" in page.buffer_label.cget("text")
+    # what the page is for is told by the "?" beside its title
+    window.ctx.tooltip.schedule(page.about, 10, 10)
+    page.about_mark.event_generate("<Button-1>")
+    pump(window, timeout=0.1)
+    assert dialogs.infos[-1][0] == "Browse a folder" and "Looking changes nothing" in dialogs.infos[-1][2][0]
+    assert window.ctx.tooltip._after is None and window.ctx.tooltip._win is None
+
+
+@pytest.mark.parametrize("width", [1040, 1100, 1300])
+def test_the_pictures_do_not_jump_while_others_are_being_fetched(tmp_path: Path, window: Any, monkeypatch: pytest.MonkeyPatch, width: int) -> None:
+    root = tmp_path / "drive"
+    make_pictures(root, 120)
+    CloudDrive(monkeypatch, tmp_path, seconds=0.03)
+    window.geometry(f"{width}x760")
+    page = open_folder(window, root)
+    wait(window, lambda: window.ctx.prefetcher.status().ready >= 3)
+    pump(window, timeout=0.4)
+    tops: list[int] = []
+    wait(window, lambda: tops.append(page.view.winfo_rooty()) or prefetch_done(window))
+    pump(window, timeout=0.6)  # "All 120 pictures are at hand", and the button is gone
+    tops.append(page.view.winfo_rooty())
+    assert not page.fetch_button.winfo_ismapped() and "at hand" in page.fetch_label.cget("text")
+    assert len({top for before, top in itertools.pairwise(tops) if top != before}) <= 1, sorted(set(tops))  # at most once, to make room
+    assert max(tops) == tops[-1]  # and never back up
+
+
+def test_a_long_message_on_the_status_line_wraps_and_the_line_is_given_back_with_the_next_folder(tmp_path: Path, window: Any) -> None:
+    make_pictures(tmp_path / "pics", 3)
+    window.geometry("1100x760")
+    page = open_folder(window, tmp_path / "pics")
+    pump(window, timeout=0.5)
+    short = page.status.winfo_height()
+    page.summary.configure(text="The folder could not be read: " + "a long reason that says why, " * 12)
+    pump(window, timeout=0.3)
+    tall = page.status.winfo_height()
+    assert tall > short and page.summary.winfo_reqwidth() <= page.status.winfo_width() and cut_off(page.status) == []
+    page.summary.configure(text="short")
+    pump(window, timeout=0.3)
+    assert page.status.winfo_height() == tall  # it does not bounce while one folder is open
+    page.refresh()
+    wait(window, lambda: page.status.winfo_height() == short)

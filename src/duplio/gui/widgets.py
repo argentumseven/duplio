@@ -121,29 +121,43 @@ class Btn(tk.Frame):
 class FlowFrame(tk.Frame):
     """Widgets laid out left to right that wrap onto the next line when the window is too narrow, so none is ever cut off.
 
-    Create the children with the flow frame as their parent and hand each one to :meth:`add`."""
+    Create the children with the flow frame as their parent and hand each one to :meth:`add`. A ``steady`` one holds texts that
+    change while they are read: it grows when it has to but does not shrink again until :meth:`settle` is called (or its width
+    changes), so that what is below it does not jump up and down."""
 
-    def __init__(self, master: tk.Misc, bg: str, hgap: int = 8, vgap: int = 6) -> None:
+    def __init__(self, master: tk.Misc, bg: str, hgap: int = 8, vgap: int = 6, *, steady: bool = False) -> None:
         super().__init__(master, bg=bg, height=1)
         self._children: list[tk.Widget] = []
+        self._followed: set[str] = set()  # children whose size is being watched
         self._gaps = (hgap, vgap)
         self._pending = False
+        self._steady = steady
+        self._tallest = (0, 0)  # (at which width, how tall it has been)
         self.bind("<Configure>", lambda _e: self._soon())
 
     def add(self, widget: tk.Widget, *, gap_after: int | None = None) -> tk.Widget:
         self._children.append(widget)
         if gap_after is not None:
             widget._flow_gap = gap_after  # type: ignore[attr-defined]
-        widget.bind("<Configure>", lambda _e: self._soon(), add="+")
+        if str(widget) not in self._followed:  # (one may come and go)
+            self._followed.add(str(widget))
+            widget.bind("<Configure>", lambda _e: self._soon(), add="+")
         self._soon()
         return widget
 
-    def field(self, text: str, make: Callable[[tk.Frame], tk.Widget], font: tkfont.Font, *, gap_after: int = 16) -> Any:
-        """A small label with the widget it names, kept together on one line; returns the widget ``make`` built."""
+    def settle(self) -> None:
+        """Forget how tall this has been: something else is shown from now on."""
+        self._tallest = (0, 0)
+        self._soon()
+
+    def field(self, text: str, make: Callable[[tk.Frame], tk.Widget], font: tkfont.Font, *, gap_after: int = 16, grow: int = 0) -> Any:
+        """A small label with the widget it names, kept together on one line; returns the widget ``make`` built. With ``grow`` it
+        takes what is left of its line, up to that many pixels (so ``make`` should build it at the least width that is any use)."""
         box = tk.Frame(self, bg=str(self.cget("bg")))
         tk.Label(box, text=text, font=font, bg=str(self.cget("bg")), fg=PALETTE["muted"]).pack(side="left", padx=(0, 6))
         widget = make(box)
-        widget.pack(side="left")
+        widget.pack(side="left", fill="x" if grow else "none", expand=bool(grow))
+        box._flow_grow = grow  # type: ignore[attr-defined]
         self.add(box, gap_after=gap_after)
         return widget
 
@@ -176,10 +190,16 @@ class FlowFrame(tk.Frame):
         y = 0
         for line in rows:
             tallest = max((h for _w, _x, _wd, h in line), default=0)
-            for widget, left, _wd, h in line:
-                widget.place(x=left, y=y + (tallest - h) // 2)  # centred on the line, so labels sit level with their boxes
+            for widget, left, wd, h in line:
+                grow = getattr(widget, "_flow_grow", 0) if widget is line[-1][0] else 0
+                room = min(width - left, max(grow, wd)) if grow else ""
+                widget.place(x=left, y=y + (tallest - h) // 2, width=room)  # centred on the line, so labels sit level with their boxes
             y += tallest + vgap
         total = max(y - vgap, 1)
+        if self._steady:
+            if self._tallest[0] == width:
+                total = max(total, self._tallest[1])
+            self._tallest = (width, total)
         if int(str(self.cget("height"))) != total:
             self.configure(height=total)
 

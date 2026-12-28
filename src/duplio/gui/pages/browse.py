@@ -40,9 +40,9 @@ VIEWS = ("Thumbnails", "Details")
 class BrowsePage(Page):
     title = "Browse a folder"
     hints = (("Enter", "open"), ("F", "star"), ("Backspace", "up"), ("F5", "reload"))
-    subtitle = ("Look inside any folder, on this computer, a phone, a NAS, a USB drive or a cloud drive. Small pictures from the drives "
-                "that are not this computer's own disk are fetched once and kept, from where you are looking onward, so moving around a "
-                "big remote folder stays quick. Looking changes nothing.")
+    about = ("Look inside any folder, on this computer, a phone, a NAS, a USB drive or a cloud drive. Small pictures from the drives "
+             "that are not this computer's own disk are fetched once and kept, from where you are looking onward, so moving around a "
+             "big remote folder stays quick. Looking changes nothing.")
 
     def __init__(self, master: tk.Misc, ctx: Context) -> None:
         super().__init__(master, ctx)
@@ -82,6 +82,39 @@ class BrowsePage(Page):
         self.address.pack(side="left", fill="x", expand=True)
         self.address.bind("<Return>", lambda _e: self.open_text(self.address.get()))
         self.address.bind("<FocusIn>", lambda _e: self.after(10, lambda: self.address.select_range(0, "end")))
+        # ---- how it is shown, then what is going on: across the whole page, so that each is one line at most window sizes and the
+        # height goes to the pictures (they wrap onto more lines when the window is narrow)
+        tools = FlowFrame(body, PALETTE["bg"], hgap=8, vgap=6)
+        gap = 12
+        tools.pack(fill="x", pady=(0, 6))
+        self.view_box = tools.field("Show", lambda box: ttk.Combobox(box, state="readonly", values=VIEWS, width=11, font=f.small), f.small,
+                                    gap_after=gap)
+        self.view_box.set(st.get("browse_view", VIEWS[0]))
+        self.size_box = tools.field("Picture size", lambda box: ttk.Combobox(box, state="readonly", values=list(BROWSE_SIZES), width=7,
+                                                                            font=f.small), f.small, gap_after=gap)
+        self.size_box.set(st.get("browse_size", "Medium") if st.get("browse_size", "Medium") in BROWSE_SIZES else "Medium")
+        self.sort_box = tools.field("Order", lambda box: ttk.Combobox(box, state="readonly", values=[o[2] for o in BROWSE_ORDERS], width=16,
+                                                                     font=f.small), f.small, gap_after=gap)
+        self.sort_box.set(order_label(st.get("browse_sort", "name"), bool(st.get("browse_desc", False))))
+        self.filter_var = tk.StringVar()
+        self.filter_var.trace_add("write", lambda *_a: self._filter_soon())
+        tools.field("Filter", lambda box: ttk.Entry(box, textvariable=self.filter_var, width=10, font=f.small), f.small, grow=340)
+        for box in (self.view_box, self.size_box, self.sort_box):
+            box.bind("<<ComboboxSelected>>", lambda _e: self._view_changed())
+        self.status = FlowFrame(body, PALETTE["bg"], hgap=14, vgap=2, steady=True)
+        self.status.pack(fill="x", pady=(0, 6))
+        self.summary = tk.Label(self.status, text="", font=f.base, bg=PALETTE["bg"], fg=PALETTE["text"], anchor="w", justify="left")
+        self.fetch_label = tk.Label(self.status, text="", font=f.base, bg=PALETTE["bg"], fg=PALETTE["muted"], anchor="w", justify="left")
+        self.fetch_button = Btn(self.status, "", self._fetch_clicked, fonts=f, padx=10, pady=2)
+        self._offers_fetch = False  # the button is only there when there is something for it to do
+        self.status.add(self.summary)
+        self.status.add(self.fetch_label, gap_after=10)
+        self.status.bind("<Configure>", self._fit_status, add="+")
+        # ---- what the pictures take up, in the free corner beside the title (two lines are kept for it, so it moves nothing)
+        tk.Frame(self.title_row, bg=PALETTE["bg"], width=1, height=2 * f.small.metrics("linespace") + 8).pack(side="left")
+        self.buffer_label = tk.Label(self.title_row, text="", font=f.small, bg=PALETTE["bg"], fg=PALETTE["muted"], anchor="e", justify="right")
+        self.buffer_label.pack(side="right", fill="x", expand=True, padx=(24, 0))
+        autowrap(self.buffer_label, margin=10, minimum=240)
         # ---- the folder tree on the left, the folder on the right; the divider can be dragged
         self.split = tk.PanedWindow(body, orient="horizontal", sashwidth=8, sashrelief="flat", bg=PALETTE["bg"], bd=0, opaqueresize=True,
                                     sashcursor="sb_h_double_arrow")
@@ -91,35 +124,6 @@ class BrowsePage(Page):
         self.split.add(self.folder_tree, minsize=200, width=int(st.get("browse_tree_width", 260)), stretch="never")
         self.split.add(main, minsize=380, stretch="always")
         self.split.bind("<ButtonRelease-1>", lambda _e: self._remember_sash())
-        # ---- how it is shown (these wrap onto more lines when the window is narrow)
-        tools = FlowFrame(main, PALETTE["bg"], hgap=8, vgap=6)
-        tools.pack(fill="x", pady=(0, 6))
-        self.view_box = tools.field("Show", lambda box: ttk.Combobox(box, state="readonly", values=VIEWS, width=11, font=f.small), f.small)
-        self.view_box.set(st.get("browse_view", VIEWS[0]))
-        self.size_box = tools.field("Picture size", lambda box: ttk.Combobox(box, state="readonly", values=list(BROWSE_SIZES), width=7,
-                                                                            font=f.small), f.small)
-        self.size_box.set(st.get("browse_size", "Medium") if st.get("browse_size", "Medium") in BROWSE_SIZES else "Medium")
-        self.sort_box = tools.field("Order", lambda box: ttk.Combobox(box, state="readonly", values=[o[2] for o in BROWSE_ORDERS], width=16,
-                                                                     font=f.small), f.small)
-        self.sort_box.set(order_label(st.get("browse_sort", "name"), bool(st.get("browse_desc", False))))
-        self.filter_var = tk.StringVar()
-        self.filter_var.trace_add("write", lambda *_a: self._filter_soon())
-        tools.field("Filter", lambda box: ttk.Entry(box, textvariable=self.filter_var, width=18, font=f.small), f.small)
-        for box in (self.view_box, self.size_box, self.sort_box):
-            box.bind("<<ComboboxSelected>>", lambda _e: self._view_changed())
-        # ---- what is going on
-        self.summary = tk.Label(main, text="", font=f.base, bg=PALETTE["bg"], fg=PALETTE["text"], anchor="w", justify="left")
-        self.summary.pack(fill="x")
-        autowrap(self.summary, margin=4, minimum=300)
-        status = tk.Frame(main, bg=PALETTE["bg"])
-        status.pack(fill="x", pady=(2, 2))
-        self.fetch_label = tk.Label(status, text="", font=f.base, bg=PALETTE["bg"], fg=PALETTE["muted"], anchor="w", justify="left")
-        self.fetch_label.pack(fill="x")
-        autowrap(self.fetch_label, margin=4, minimum=300)
-        self.fetch_button = Btn(status, "", self._fetch_clicked, fonts=f, padx=10, pady=3)
-        self.buffer_label = tk.Label(main, text="", font=f.small, bg=PALETTE["bg"], fg=PALETTE["muted"], anchor="w", justify="left")
-        self.buffer_label.pack(fill="x", pady=(0, 6))
-        autowrap(self.buffer_label, margin=4, minimum=300)
         # ---- the folder
         self.selected_label = tk.Label(main, text="", font=f.mono, bg=PALETTE["bg"], fg=PALETTE["muted"], anchor="w")
         self.selected_label.pack(side="bottom", fill="x", pady=(4, 0))
@@ -141,6 +145,13 @@ class BrowsePage(Page):
         canvas.bind("<Key-F>", lambda _e: self._star_selected())
         self._last_hover = ""
         self._set_buttons()
+
+    def _fit_status(self, event: tk.Event) -> None:
+        """A long message (why a folder could not be read) wraps at the width of the page instead of running off it."""
+        room = max(event.width - 10, 300)
+        for label in (self.summary, self.fetch_label):
+            if int(float(str(label.cget("wraplength")))) != room:
+                label.configure(wraplength=room)
 
     # ---- settings of the view ------------------------------------------------------------------
     @property
@@ -311,6 +322,7 @@ class BrowsePage(Page):
         if self._job is not None:
             self._job.cancel.cancel("moved on")
         self._set_buttons()
+        self.status.settle()
         cached = None if refresh else self.ctx.browse_cache.get(location.backend, location.path, hidden)
         if cached is not None:
             self._loaded(cached, location, generation)
@@ -534,10 +546,12 @@ class BrowsePage(Page):
                 text = "On this computer's own disk: pictures are made as you scroll, and copied nowhere"
         self.fetch_label.configure(text=text, fg=colour)
         self.fetch_button.configure(text=button)
-        if button and not self.fetch_button.winfo_ismapped():
-            self.fetch_button.pack(anchor="w", pady=(4, 0))
-        elif not button:
-            self.fetch_button.pack_forget()
+        if bool(button) != self._offers_fetch:
+            self._offers_fetch = bool(button)
+            if button:
+                self.status.add(self.fetch_button)
+            else:
+                self.status.remove(self.fetch_button)
         self.buffer_label.configure(text=self._buffer_text(), fg=PALETTE["warn"] if thumbs.low_memory else PALETTE["muted"])
 
     def _buffer_store(self) -> Any:

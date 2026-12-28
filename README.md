@@ -337,7 +337,7 @@ Open it on a Tresorit, NAS, phone or SFTP folder and move around freely:
 - What is on screen stays on screen: an image that is being shown is never thrown away to make room. Images that were let go
   are made again from the pictures held in memory or saved on disk, **not fetched from the drive again**.
 - **Failsafes.** Memory has its limit (Automatic: an eighth of the computer's memory, between 192 MB and 1 GB; Settings offers up
-  to 4 GB), the disk has its own (see above), both take effect the moment they are chosen, and the line under the folder shows
+  to 4 GB), the disk has its own (see above), both take effect the moment they are chosen, and the line beside the page's title shows
   what is in use of each. If the computer runs short of memory the limit is cut to a quarter and the line says so. When **this
   folder alone** would fill the disk buffer, fetching **stops and says so** instead of throwing its own pictures away only to
   fetch them again. It also stops, saying why, when this computer's disk has under 2 GB free. The queues are bounded, so
