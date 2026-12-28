@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tkinter as tk
 from collections.abc import Callable, Sequence
+from functools import partial
 from tkinter import ttk
 from typing import TYPE_CHECKING
 
@@ -186,13 +187,8 @@ class PairView(tk.Frame):
         if tile is None:
             return
         fetch = None
-        if tile.kind == "picture":
-            def fetch() -> None:
-                self.ctx.thumbs.forget_reason(tile)
-                self.painter.fetch_online_only = True
-                self.view.redraw_all()
-                self.painter.fetch_online_only = False
-
+        if tile.kind in ("picture", "video"):
+            fetch = partial(self.painter.fetch_this, tile)
         actions.context_menu(self.ctx, tile, event.x_root, event.y_root, [
             ("Select" if tile.key not in self.selected else "Unselect", lambda: self.toggle(tile)),
         ], fetch, self.view.redraw_all)

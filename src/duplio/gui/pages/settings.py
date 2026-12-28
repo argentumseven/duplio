@@ -63,9 +63,9 @@ class SettingsPage(Page):
         heading("Pictures from USB, network, phone and cloud drives")
         note("Duplio takes the small preview that is already inside a photo (or a picture of the first moments of a movie) and keeps it, "
              "so looking at pictures on a USB drive, a phone, a NAS or a cloud drive does not read the photos again and again. "
-             "Pictures are held in memory first; only when memory is full do the next ones go to the disk buffer, and when that "
-             "is full the oldest are let go. A picture is in one place, not both. Pictures on this computer's own disk are quick to "
-             "make again, so none are put on disk for them. These choices take effect as soon as you make them.")
+             "While Duplio is open they are held in memory, up to the limit below, and they are saved on this computer as they arrive, "
+             "up to the other limit, so they are there the next time. Pictures on this computer's own disk are quick to make again, so "
+             "they are not copied anywhere. These choices take effect as soon as you make them.")
         keeps = ["between runs (kept unencrypted; recommended)", "until Duplio closes"]
         self.keep = choice("Remember pictures", keeps, keeps[0 if s.previews.keep == "persistent" else 1])
         self.days_choices = [(7, "a week"), (30, "30 days"), (60, "60 days"), (180, "6 months"), (365, "a year"), (0, "never")]
@@ -81,15 +81,16 @@ class SettingsPage(Page):
         shown = next((label for n, label in self.buffer_sizes if n == s.previews.max_bytes), describe(s.previews.max_bytes))
         self.buffer = choice("Picture buffer on disk, up to", sizes if shown in sizes else [shown, *sizes], shown)
         note("Roughly 1 to 4 MB per hundred pictures (a little more without Pillow). Nothing is reserved: this is only the ceiling. "
-             "When it is reached the pictures nobody has looked at for the longest are let go first, never the folder you are looking at.",
+             "When it is reached the pictures nobody has looked at for the longest are let go first, never the folder you are looking at. "
+             "Duplio never takes more than a quarter of the free space of the disk, whatever is chosen here.",
              (2, 6))
         self.memory_sizes = [(0, f"Automatic ({describe(default_image_budget())})"), (256 * MIB, "256 MB"), (512 * MIB, "512 MB"), (GIB, "1 GB"),
                              (2 * GIB, "2 GB"), (4 * GIB, "4 GB")]
         labels = [label for _n, label in self.memory_sizes]
-        self.memory = choice("Memory for pictures", labels,
+        self.memory = choice("Memory for pictures, up to", labels,
                              next((label for n, label in self.memory_sizes if n == s.previews.memory_bytes), labels[0]))
-        note("Pictures are held in memory first. When it is full the next ones go to the disk buffer above, and when that is full "
-             "the oldest are let go, never the folder you are looking at. Memory shrinks by itself if the computer runs short of it.", (2, 6))
+        note("The limit for all pictures in memory: the ones on screen and the ones held for remote drives. It shrinks by itself if the "
+             "computer runs short of memory.", (2, 6))
         self.whole_folder = tk.BooleanVar(value=s.previews.prefetch_folder)
         check("Browse: fetch a folder's pictures in the background", self.whole_folder, self.apply_pictures)
         note("From the part you are looking at to the end of the folder, then back to the start. Jump ahead and it carries on from there. "
@@ -100,6 +101,8 @@ class SettingsPage(Page):
              "the picture, so it uses the network the first time you look at a folder.", (0, 6))
         self.cloud = tk.BooleanVar(value=s.previews.online_only)
         check("Fetch pictures of cloud-only files too (this downloads them)", self.cloud, self.apply_pictures)
+        note("For files of a synchronised folder on this computer (OneDrive, iCloud, Dropbox) that are only in the cloud: looking at one puts "
+             "the whole file on this computer's disk. A cloud drive of its own, such as Tresorit Drive, does not need this.", (0, 6))
         for box in (self.keep, self.keep_days, self.mode, self.buffer, self.memory):
             box.bind("<<ComboboxSelected>>", lambda _e: self.apply_pictures(), add="+")
         row = tk.Frame(body, bg=bg)

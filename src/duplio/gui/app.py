@@ -305,7 +305,7 @@ class DuplioWindow(tk.Tk):
         if not ctx.confirm("Clear memory buffer", "Empty the picture buffer in memory?",
                            [f"Duplio is holding {what} in memory (small copies, so pictures appear quickly).",
                             "Only these copies are emptied. Your own files and folders are not touched.",
-                            "Pictures on screen are drawn again: from the disk buffer if they had moved on to it, otherwise from their drive."],
+                            "Those that are saved on disk come back from there; the others are fetched from their drive again."],
                            confirm="Clear memory buffer"):
             return
         ctx.prefetcher.reset()  # what it had filled is gone; it does not start again by itself
@@ -415,6 +415,7 @@ class DuplioWindow(tk.Tk):
         try:
             self.ctx.state.set("geometry", self.geometry())
             self.ctx.state.save()
+            self.withdraw()  # gone from the screen at once; a drive that is slow to let go is nobody's concern any more
             self.ctx.prefetcher.close()
             self.ctx.thumbs.close()
             self.ctx.previews.close()

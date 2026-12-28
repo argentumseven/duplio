@@ -1,17 +1,19 @@
-"""The hot tier of the picture buffer: finished thumbnails held in memory.
+"""The pictures held in memory: finished thumbnails of remote drives, up to a limit.
 
-A picture that has been fetched goes here first. Only when memory is full does a picture go on to the disk buffer (the warm
-tier, see ``store.py``), and only when that is full are the oldest ones let go. A picture is in one tier or the other, not
-both. Pictures of the folder on screen are never pushed out to make room for each other: when memory is full of them, the
-next one goes straight to disk instead, so the part nearest the viewer (which is fetched first) stays at hand in memory.
+A thumbnail fetched from a remote drive is held here, where it costs nothing to show again, and is saved to the disk buffer
+(``store.py``) by the preview service. When memory is full the ones looked at longest ago leave; those already saved are
+simply dropped, the others are handed back to be written first. Pictures of the folder on screen are never pushed out to make
+room for each other: when memory is full of them the next one goes to disk only, so the part nearest the viewer (which is
+fetched first) stays in memory.
 
-Nothing here touches the disk or Tk; the caller writes what this hands back to the disk buffer.
+Nothing here touches the disk or Tk.
 """
 
 from __future__ import annotations
 
 import threading
 from collections import OrderedDict
+from collections.abc import Iterable
 from typing import NamedTuple
 
 from duplio.preview.store import StoredThumb, ThumbStore
@@ -20,18 +22,16 @@ OVERHEAD = 200  # bytes counted for each held picture besides its data (the book
 
 
 class Spilled(NamedTuple):
-    """A picture that left memory: to go on to the disk buffer when ``demote`` (its drive is one that is kept on disk)."""
+    """A picture that left memory without having been saved: the caller writes it to the disk buffer."""
 
     key: str
     drive: str
     thumb: StoredThumb
-    demote: bool
 
 
 class _Held(NamedTuple):
     thumb: StoredThumb
     drive: str
-    demote: bool
     cost: int
 
 
@@ -43,6 +43,8 @@ class MemoryTier:
         self._lock = threading.Lock()
         self._items: OrderedDict[str, _Held] = OrderedDict()  # oldest first
         self._bytes = 0
+        self._unsaved: OrderedDict[str, None] = OrderedDict()  # held here and not yet in the disk buffer, oldest first
+        self._unsaved_bytes = 0
         self._pinned: frozenset[str] = frozenset()
 
     # ------------------------------------------------------------------ access
@@ -58,18 +60,52 @@ class MemoryTier:
         with self._lock:
             return key in self._items
 
-    def put(self, key: str, drive: str, thumb: StoredThumb, *, demote: bool) -> list[Spilled]:
-        """Hold a picture. Returns the pictures that no longer fit (possibly this one), for the caller to move on or drop."""
-        cost = len(thumb.data) + OVERHEAD
+    def put(self, key: str, drive: str, thumb: StoredThumb) -> list[Spilled]:
+        """Hold a picture that was just fetched. Returns the ones that no longer fit and were never saved (possibly this one)."""
         with self._lock:
-            old = self._items.pop(key, None)
-            if old is not None:
-                self._bytes -= old.cost
-            self._items[key] = _Held(thumb, drive, demote, cost)
-            self._bytes += cost
+            self._forget(key)
+            self._insert(key, drive, thumb)
+            self._unsaved[key] = None
+            self._unsaved_bytes += len(thumb.data)
             if self._bytes <= self.max_bytes:
                 return []
             return self._make_room(newcomer=key, allow_pinned=False)
+
+    def offer(self, key: str, drive: str, thumb: StoredThumb) -> bool:
+        """Hold a copy of a picture that is in the disk buffer, if there is room to spare: nothing is pushed out for it."""
+        with self._lock:
+            if key in self._items:
+                return True
+            if self._bytes + len(thumb.data) + OVERHEAD > self.max_bytes:
+                return False
+            self._insert(key, drive, thumb)
+            return True
+
+    def _insert(self, key: str, drive: str, thumb: StoredThumb) -> None:
+        cost = len(thumb.data) + OVERHEAD
+        self._items[key] = _Held(thumb, drive, cost)
+        self._bytes += cost
+
+    def _forget(self, key: str) -> _Held | None:
+        """Take a picture out (caller holds the lock)."""
+        held = self._items.pop(key, None)
+        if held is not None:
+            self._bytes -= held.cost
+            self._mark_saved(key, held)
+        return held
+
+    def _mark_saved(self, key: str, held: _Held) -> bool:
+        if key not in self._unsaved:
+            return False
+        del self._unsaved[key]
+        self._unsaved_bytes -= len(held.thumb.data)
+        return True
+
+    def _drop(self, key: str, out: list[Spilled]) -> None:
+        unsaved = key in self._unsaved
+        held = self._forget(key)
+        if unsaved and held is not None:
+            out.append(Spilled(key, held.drive, held.thumb))
 
     def _make_room(self, *, newcomer: str | None, allow_pinned: bool) -> list[Spilled]:
         """Let pictures go until the tier is a little under its limit (caller holds the lock).
@@ -80,25 +116,42 @@ class MemoryTier:
         target = int(self.max_bytes * 0.9)
         out: list[Spilled] = []
         pinned = self._pinned
-        for key in list(self._items):
+        for key in [k for k in self._items if k != newcomer and k not in pinned]:
             if self._bytes <= target:
                 break
-            if key == newcomer or key in pinned:
-                continue
-            out.append(self._drop(key))
-        if self._bytes > self.max_bytes and newcomer is not None and newcomer in self._items:
-            out.append(self._drop(newcomer))  # nothing else could go: this one does not fit
+            self._drop(key, out)
+        if self._bytes > self.max_bytes and newcomer is not None:
+            self._drop(newcomer, out)  # nothing else could go: this one does not fit
         if allow_pinned and self._bytes > self.max_bytes:
             for key in list(self._items):
                 if self._bytes <= target:
                     break
-                out.append(self._drop(key))
+                self._drop(key, out)
         return out
 
-    def _drop(self, key: str) -> Spilled:
-        held = self._items.pop(key)
-        self._bytes -= held.cost
-        return Spilled(key, held.drive, held.thumb, held.demote)
+    # ------------------------------------------------------------------ saving
+    def unsaved(self, limit: int) -> list[Spilled]:
+        """Up to ``limit`` pictures that are not in the disk buffer yet, the longest-waiting first. They stay held."""
+        with self._lock:
+            out: list[Spilled] = []
+            for key in self._unsaved:
+                if len(out) >= limit:
+                    break
+                held = self._items[key]
+                out.append(Spilled(key, held.drive, held.thumb))
+            return out
+
+    def mark_saved(self, keys: Iterable[str] | None = None) -> None:
+        """These (or, with ``None``, all) need no saving any more."""
+        with self._lock:
+            if keys is None:
+                self._unsaved.clear()
+                self._unsaved_bytes = 0
+                return
+            for key in keys:
+                held = self._items.get(key)
+                if held is not None:
+                    self._mark_saved(key, held)
 
     # ------------------------------------------------------------------ housekeeping
     def set_limit(self, max_bytes: int) -> list[Spilled]:
@@ -114,26 +167,19 @@ class MemoryTier:
         with self._lock:
             self._pinned = frozenset(keys)
 
-    def pinned_bytes(self) -> int:
+    def pinned_bytes(self, *, unsaved_only: bool = False) -> int:
         with self._lock:
             pinned = self._pinned
+            if unsaved_only:
+                return sum(len(self._items[key].thumb.data) for key in self._unsaved if key in pinned)
             return sum(held.cost for key, held in self._items.items() if key in pinned)
-
-    def take_all(self, *, newest_first: bool = True) -> list[Spilled]:
-        """Empty the tier and hand back everything in it (to move it on to the disk buffer when the program closes)."""
-        with self._lock:
-            keys = list(self._items)
-            if newest_first:
-                keys.reverse()
-            out = [self._drop(key) for key in keys]
-            self._bytes = 0
-            return out
 
     def clear(self) -> int:
         with self._lock:
             removed = len(self._items)
             self._items.clear()
-            self._bytes = 0
+            self._unsaved.clear()
+            self._bytes = self._unsaved_bytes = 0
             return removed
 
     @property
@@ -146,10 +192,20 @@ class MemoryTier:
         with self._lock:
             return self._bytes
 
+    @property
+    def unsaved_count(self) -> int:
+        with self._lock:
+            return len(self._unsaved)
+
+    @property
+    def unsaved_bytes(self) -> int:
+        with self._lock:
+            return self._unsaved_bytes
+
 
 class BufferView:
-    """The memory tier and the disk buffer of a drive's pictures seen as one buffer: what the background fetch (is it full?)
-    and the status line (how much is in each?) ask about."""
+    """The memory and the disk buffer of a remote drive's pictures seen as one: what the background fetch (is there room?) and
+    the status line (how much is in each?) ask about. A picture that is both in memory and saved on disk counts once."""
 
     def __init__(self, hot: MemoryTier, warm: ThumbStore) -> None:
         self.hot = hot
@@ -157,19 +213,21 @@ class BufferView:
 
     @property
     def count(self) -> int:
-        return self.hot.count + self.warm.count
+        return self.hot.unsaved_count + self.warm.count
 
     @property
     def total_bytes(self) -> int:
-        return self.hot.total_bytes + self.warm.total_bytes
+        return self.hot.unsaved_bytes + self.warm.total_bytes
 
     @property
     def max_bytes(self) -> int:
-        return self.hot.max_bytes + self.warm.max_bytes
+        """Room for pictures. When they are kept between runs each one ends up on disk, so the disk limit is what counts;
+        otherwise the disk only takes what memory has no room for, and the two add up."""
+        return self.warm.limit if self.warm.persistent else self.hot.max_bytes + self.warm.limit
 
     @property
     def fullness(self) -> float:
-        """How much of the two together is used (1.0 = full)."""
+        """How much of the room is used (1.0 = full)."""
         return 1.0 if self.max_bytes <= 0 else min(self.total_bytes / self.max_bytes, 9.99)
 
     @property
@@ -177,7 +235,8 @@ class BufferView:
         return self.warm.persistent
 
     def pinned_bytes(self) -> int:
-        return self.hot.pinned_bytes() + self.warm.pinned_bytes()
+        """How much of the room the folder on screen takes."""
+        return self.warm.pinned_bytes() + self.hot.pinned_bytes(unsaved_only=self.warm.persistent)
 
     def free_disk(self) -> int | None:
         return self.warm.free_disk()

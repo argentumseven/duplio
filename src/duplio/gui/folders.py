@@ -37,7 +37,7 @@ def describe_folder(ctx: Context, text: str) -> tuple[str, str]:
     note = "  Not encrypted!" if "not encrypted" in caps.label.lower() else ""
     color = PALETTE["bad"] if note else PALETTE["muted"]
     if caps.virtual:
-        return f"{caps.label} · a cloud drive: files are not downloaded unless you ask · {speed}", color
+        return f"{caps.label} · a cloud drive · {speed}", color
     return f"{caps.label} · reading is {speed}{note}", color
 
 

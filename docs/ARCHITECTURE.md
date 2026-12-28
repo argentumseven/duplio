@@ -114,23 +114,32 @@ The review screens and `duplio preview` show pictures without paying for them tw
   byte-budgeted reader, so a hostile file cannot make it read without limit.
 - `jpeg.py` and `png.py` decode and encode thumbnails in pure Python (baseline JPEG matches Pillow within rounding), so the
   picture pane needs nothing installed. `render.py` turns a picture into half-block characters, applying EXIF orientation.
-- `store.py` keeps pictures on disk (the warm tier): a session store in a temporary folder or a persistent one in the cache
-  folder, indexed in SQLite by a hash of drive, path, size and modification time, with no file names, trimmed
-  least-recently-used to a size cap (4 GiB by default). `memory.py` is the hot tier: a byte-limited, thread-safe,
-  least-recently-used `MemoryTier` of the same small pictures. `PreviewService` puts a made picture in the hot tier;
-  only what that has no room for (`Spilled`) goes on to the warm tier, and only for drives that are not the computer's own
-  disk (`Capabilities.internal` is false: USB, network, phone, cloud, optical; mode `always` overrides that). So a picture is
-  in one tier, not both; the pictures pinned as the folder on screen are never evicted to make room for each other (the
-  newcomer spills instead), and closing flushes the hot tier to the warm one. `BufferView` shows the two as one buffer to the
-  background fetch and the status line. The window's `Thumbnailer` splits its memory budget: a quarter (at most 512 MiB) for the
-  decoded Tk images, the rest for the hot tier (`PreviewService.set_memory_limit`). The window's key chords Ctrl+Shift+M and
-  Ctrl+Shift+D (`DuplioWindow.clear_memory_buffer`, `clear_disk_buffer`) empty each tier, asking first.
+- `memory.py` holds the pictures of remote drives in memory (`MemoryTier`: byte-limited, thread-safe, least recently used first
+  out, the folder on screen last) and knows which of them are not on disk yet. `store.py` keeps them on disk: a persistent store
+  in the cache folder, or a session store in a temporary folder, indexed in SQLite by a hash of drive, path, size and
+  modification time, with no file names, trimmed least-recently-used to `limit`: the chosen size (4 GiB by default) or a quarter
+  of the free space, whichever is less.
 - `service.py` is the cheapest-first ladder: cache, then a ranged read of the photo's own thumbnail, then a bounded whole read
-  only when the file is small or the caller asked, otherwise `Unavailable` with a reason. It also chooses the cheapest member of
-  a group of identical files (`pick_source`) and prefetches the next groups in the background (two workers, a per-drive
-  limit, newest request first).
+  only when the file is small or the caller asked, otherwise `Unavailable` with a reason. One `_Reader` per picture opens the
+  file once and times the drive; `_Speeds` turns those times into a verdict, so a cloud drive that presents itself as a local
+  disk is found out. `PreviewService.is_remote` (not `Capabilities.internal`, or measured to be slow) decides everything about
+  keeping: pictures of the computer's own disk go into neither tier (mode `always` overrides that). A fetched picture goes into
+  memory at once and a saver thread writes it to the store about a second later, in batches, so a killed program loses next to
+  nothing; with `keep = session` the store only takes what memory has no room for (`Spilled`). `BufferView` shows the two as one
+  buffer to the background fetch and the status line. Reads of one drive go through a `_Lane`: a few at a time, what is on screen
+  first, read-ahead never in the last free place, and a read-ahead that somebody starts looking at moves up.
+- `gui/prefetch.py` (`FolderPrefetcher`) fetches a remote folder with one cursor: the next picture is the first missing one at or
+  after the place the viewer is at, else the first missing one from the beginning. `move_to` moves the cursor and lets go of long
+  reads for places left behind; failures are retried in rounds after the rest, and a drive that stops answering is waited for.
+  `gui/thumbs.py` (`Thumbnailer`) serves the screen: rows on screen from the top (`VirtualList.urgency`), then just ahead; rows just
+  behind wait until they are seen, unless they cost nothing. It retries transient failures, never evicts an image that Tk says
+  is in use, and splits the memory budget: a quarter (at most 512 MiB) for the decoded Tk images, the rest for the memory tier
+  (`PreviewService.set_memory_limit`). The window's key chords Ctrl+Shift+M and Ctrl+Shift+D (`DuplioWindow.clear_memory_buffer`,
+  `clear_disk_buffer`) empty each tier, asking first.
+- `pick_source` chooses the cheapest member of a group of identical files, and `PreviewService.prefetch` fetches the next groups of
+  the review screen in the background (two workers).
 - `vfs/mounts.py` decides whether a drive is slow or virtual (Windows placeholder attributes, macOS dataless files, volume
-  labels such as Tresorit/OneDrive, WebDAV redirector paths), and `duplio drives` explains each verdict.
+  labels such as Tresorit/OneDrive, FUSE file systems that are not known to be local, WebDAV redirector paths), and `duplio drives` explains each verdict.
 
 `vfs/listing.py` is a short-lived memory of folder listings for the folder browser (`tui/picker.py`); scans never use it.
 

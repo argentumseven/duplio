@@ -180,12 +180,8 @@ class FavoritesPage(Page):
             return
         first_row, last_row = self.view.visible_range()
         per_row = self.painter.browse_columns(self.view.width, self.box)
-        span = max(3, last_row - first_row)
-        low, high = max(first_row - span, 0), min(last_row + span, math.ceil(len(self.items) / per_row))
         generation = self._generation
-        for row in range(low, high):
-            if first_row <= row < last_row:
-                continue
+        for row in self.view.rows_around(max(3, last_row - first_row)):
             for item in self.items[row * per_row : (row + 1) * per_row]:
                 if item.tile is not None and item.tile.picture_key and self.ctx.thumbs.peek(item.tile, self.box) is None \
                         and not self.ctx.thumbs.reason(item.tile):

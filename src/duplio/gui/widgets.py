@@ -376,6 +376,23 @@ class VirtualList(tk.Frame):
         first, last = self._window
         return first - 3 <= index < last + 3
 
+    def urgency(self, index: int) -> tuple[int, int]:
+        """How soon this row matters: ``(0 on screen, 1 ahead, 2 behind, then which comes first)``. Safe from any thread."""
+        first, last = self._window
+        if index < first:
+            return 2, first - index
+        return (0 if index < last else 1), index
+
+    def rows_around(self, span: int) -> list[int]:
+        """The rows up to ``span`` beyond the ones on screen: those ahead first, nearest first, then those behind."""
+        first, last = self.visible_range()
+        return [*range(last, min(last + span, len(self._heights))), *range(first - 1, max(first - 1 - span, -1), -1)]
+
+    def near(self, index: int, span: int) -> bool:
+        """Is this row within ``span`` rows of the screen? Safe from any thread."""
+        first, last = self._window
+        return first - span <= index < last + span
+
     def refresh(self) -> None:
         """Draw the rows that came into view and forget the ones that left."""
         self.canvas.delete("empty")

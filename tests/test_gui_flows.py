@@ -8,6 +8,8 @@ from __future__ import annotations
 import gc
 import hashlib
 import os
+import threading
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -349,7 +351,8 @@ def test_browse_shows_a_folder_and_fetches_all_its_pictures_into_the_buffer(tmp_
     assert status.state == "finished" and status.ready == 24 and status.total == 24
     assert [i.name for i in page.shown][:3] == ["IMG_000.jpg", "IMG_001.jpg", "IMG_002.jpg"] and len(page.shown) == 25
     wait(window, lambda: "All 24 pictures are at hand" in page.fetch_label.cget("text"))
-    assert "pictures" in page.buffer_label.cget("text") and "in memory" in page.buffer_label.cget("text")
+    assert "24 remote pictures held" in page.buffer_label.cget("text")
+    wait(window, lambda: "24 saved for next time" in page.buffer_label.cget("text"))  # a moment later, without closing anything
     # every picture is at hand without asking the folder again
     reads = window.ctx.previews.stats.fetched
     page.view.canvas.yview_moveto(1.0)
@@ -405,15 +408,16 @@ def test_browse_says_so_when_the_buffer_is_full_instead_of_throwing_pictures_awa
     make_pictures(root, 40)
     window.ctx.settings.previews.max_bytes = 30_000
     window.ctx.previews.apply_settings()
-    window.ctx.previews.set_memory_limit(10_000)  # (a little room in memory, a little on disk: 40 kB for 40 pictures of about 2 kB)
-    page = open_folder(window, root)
+    page = open_folder(window, root)  # 40 pictures of about 2 kB each
     wait(window, lambda: prefetch_done(window))
     status = window.ctx.prefetcher.status()
     assert status.state == "stopped" and "fill the picture buffer" in status.reason
     wait(window, lambda: "Stopped" in page.fetch_label.cget("text"))
     assert "Settings" in page.fetch_label.cget("text") and page.fetch_button.cget("text") == "Try again"
-    store = window.ctx.previews.buffer_for(page._preview_items()[0])
-    assert store is not None and store.total_bytes <= 40_000  # and the limit (memory and disk together) held
+    store = window.ctx.previews.buffer_for(page._pictures[0])
+    assert store is not None and store.total_bytes <= 30_000 + 4 * 3000  # and the limit held (but for the few that were on their way)
+    window.ctx.previews.flush()
+    assert store.warm.total_bytes <= 30_000
 
 
 def test_leaving_the_browser_pauses_the_background_fetch_and_coming_back_resumes_it(tmp_path: Path, window: Any, usb: None) -> None:
@@ -1369,10 +1373,10 @@ def test_a_folder_on_the_computers_own_disk_shows_pictures_but_keeps_none_on_dis
     wait(window, lambda: window.ctx.thumbs.stats()["images"] >= 12)  # all shown ...
     assert window.ctx.prefetcher.status().state == "idle"  # ... with nothing fetched ahead in the background
     pump(window, timeout=0.5)
-    assert "Pictures are made as you scroll" in page.fetch_label.cget("text")
+    assert "pictures are made as you scroll, and copied nowhere" in page.fetch_label.cget("text")
     assert not page.fetch_button.winfo_ismapped()
-    assert "not kept on disk" in page.buffer_label.cget("text")
-    assert window.ctx.previews.stored() == (0, 0) and not (dirs.cache / "previews").exists()
+    assert "Disk" not in page.buffer_label.cget("text") and "held" not in page.buffer_label.cget("text")
+    assert window.ctx.previews.held() == (0, 0) and window.ctx.previews.stored() == (0, 0) and not (dirs.cache / "previews").exists()
 
 
 def test_choosing_the_memory_for_pictures_on_screen_is_used_and_shown_at_once(tmp_path: Path, window: Any, dirs: AppDirs) -> None:
@@ -1431,13 +1435,13 @@ def test_the_two_buffers_are_emptied_by_two_separate_key_chords_shown_in_the_bar
     root = tmp_path / "usb stick"
     make_pictures(root, 10)
     previews = window.ctx.previews
-    previews.set_memory_limit(7_000)  # room for only a few in memory: the rest of the folder goes on to the disk buffer
+    previews.set_memory_limit(7_000)  # room for only a few in memory
     dialogs = Dialogs(window.ctx)
     page = open_folder(window, root)
     wait(window, lambda: prefetch_done(window))
-    held, _ = previews.held()
-    stored, _ = previews.stored()
-    assert 0 < held < 10 and stored > 0 and held + stored == 10  # memory first; the disk only for what memory had no room for
+    wait(window, lambda: previews.stored()[0] == 10)  # all of them are saved
+    held, stored = previews.held()[0], 10
+    assert 0 < held < 10
     for key in ("home", "browse", "favorites", "compare", "settings"):  # on every page the bar names both chords
         window.show(key)
         texts = keybar_texts(window)
@@ -1453,6 +1457,7 @@ def test_the_two_buffers_are_emptied_by_two_separate_key_chords_shown_in_the_bar
     window.show("browse")
 
     # the memory chord: no leaves everything alone, yes empties memory only, and what is on screen comes back from the disk buffer
+    fetched = previews.stats.fetched
     dialogs.answer = False
     (window.focus_get() or window).event_generate("<Control-Shift-Key-M>")
     pump(window, timeout=0.3)
@@ -1462,10 +1467,10 @@ def test_the_two_buffers_are_emptied_by_two_separate_key_chords_shown_in_the_bar
     pump(window, timeout=0.5)
     assert any(f"Emptied the memory buffer ({held:,} pictures)" in info[1] for info in dialogs.infos)  # all that was held went
     assert previews.stored()[0] == stored  # the disk buffer was not touched
-    wait(window, lambda: window.ctx.thumbs.stats()["images"] == 10)  # the pictures on screen were drawn again (from disk or the drive)
+    wait(window, lambda: window.ctx.thumbs.stats()["images"] == 10)  # the pictures on screen were drawn again ...
+    assert previews.stats.fetched == fetched  # ... from the disk buffer, not from the drive
 
     # the disk chord: no leaves everything alone, yes empties the disk buffer only
-    previews.stats.fetched = 0
     dialogs.answer = False
     (window.focus_get() or window).event_generate("<Control-Shift-Key-D>")
     pump(window, timeout=0.3)
@@ -1526,3 +1531,186 @@ def _all_widgets(root: Any) -> list[Any]:
     for child in root.winfo_children():
         out.extend(_all_widgets(child))
     return out
+
+
+# --------------------------------------------------------------------------- a drive in the cloud
+class CloudDrive:
+    """Makes a folder behave like a cloud drive: the first time a file is opened it is downloaded, which takes a while."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, root: Path, *, seconds: float, honest: bool = True) -> None:
+        from duplio.vfs.base import Capabilities, MediaKind
+        from duplio.vfs.local import LocalBackend
+
+        self.downloads: list[int] = []  # the numbers in the names of the files, in the order they were downloaded
+        self._have: set[str] = set()
+        self._lock = threading.Lock()
+        here = str(root)
+        caps = Capabilities(kind=MediaKind.LOCAL, virtual=honest, label="Virtual/cloud drive" if honest else "Local disk (ntfs)")
+        real_caps, real_open, real_device = LocalBackend.capabilities, LocalBackend.open_read, LocalBackend.device_key
+
+        def open_read(backend: Any, path: str) -> Any:
+            if path.startswith(here):
+                with self._lock:
+                    new = path not in self._have
+                    self._have.add(path)
+                    if new:
+                        self.downloads.append(int(Path(path).stem.split("_")[1]))
+                if new:
+                    time.sleep(seconds)
+            return real_open(backend, path)
+
+        monkeypatch.setattr(LocalBackend, "capabilities", lambda b, p: caps if str(p).startswith(here) else real_caps(b, p))
+        monkeypatch.setattr(LocalBackend, "device_key", lambda b, p: "local:T:" if str(p).startswith(here) else real_device(b, p))
+        monkeypatch.setattr(LocalBackend, "open_read", open_read)
+
+
+def test_scrolling_down_a_cloud_folder_fetches_from_there_on_and_then_what_is_missing_from_the_beginning(
+        tmp_path: Path, window: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "drive"
+    make_pictures(root, 90)
+    for n in range(7):  # folders come first in the list and must not throw the counting off
+        (root / f"folder {n}").mkdir()
+    drive = CloudDrive(monkeypatch, tmp_path, seconds=0.06)
+    page = open_folder(window, root)
+    wait(window, lambda: len(drive.downloads) >= 8)
+    assert max(drive.downloads[:8]) < 14  # it began at the top
+    page.view.canvas.yview_moveto(0.6)
+    pump(window, timeout=0.3)
+    before = len(drive.downloads)
+    first, last = page.view.visible_range()
+    per_row = page._per_row
+    on_screen = [int(i.name[4:7]) for i in page.shown[first * per_row : last * per_row]]
+    wait(window, lambda: prefetch_done(window))
+    after = drive.downloads[before:]
+    ahead = [n for n in after if n >= on_screen[0]]
+    behind = [n for n in after if n < on_screen[0]]
+    assert after[: len(ahead)] == ahead  # everything from here to the end came first ...
+    assert sorted(drive.downloads) == list(range(90))  # ... then the rest, each picture once
+    for part in (ahead, behind):  # and both in order (four are on their way at a time, so neighbours may swap)
+        assert all(abs(place - part.index(n)) <= 6 for place, n in enumerate(sorted(part)))
+    assert "All 90 pictures are at hand" in page.fetch_label.cget("text") or window.ctx.prefetcher.status().ready == 90
+
+
+def test_a_cloud_drive_that_looks_like_a_local_disk_is_found_out_and_its_pictures_are_kept(
+        tmp_path: Path, window: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "drive"
+    make_pictures(root, 40)
+    drive = CloudDrive(monkeypatch, tmp_path, seconds=0.2, honest=False)
+    page = open_folder(window, root)
+    assert window.ctx.prefetcher.status().state == "idle"  # it said it was this computer's own disk
+    wait(window, lambda: window.ctx.prefetcher.status().state == "running")  # but it answers like something far away
+    assert len(drive.downloads) < 25
+    wait(window, lambda: prefetch_done(window))
+    pump(window, timeout=0.4)
+    assert window.ctx.prefetcher.status().ready == 40 and "held" in page.buffer_label.cget("text")
+    wait(window, lambda: window.ctx.previews.stored()[0] >= 33)  # (the first few came before it was known)
+
+
+def test_pictures_on_the_screen_stay_there_however_little_memory_there_is(tmp_path: Path, window: Any, usb: None) -> None:
+    root = tmp_path / "pics"
+    make_pictures(root, 60)
+    page = open_folder(window, root)
+    wait(window, lambda: prefetch_done(window))
+    thumbs = window.ctx.thumbs
+    for place in (0.0, 0.3, 0.6, 0.9, 0.2):
+        thumbs._image_budget = 1000  # not even room for one
+        page.view.canvas.yview_moveto(place)
+        first_last = page.view.visible_range()
+        wait(window, lambda: drawn_pictures(page.view)[1] == 0 and len(drawn_pictures(page.view)[0]) >= page._per_row)
+        pump(window, timeout=0.6)  # pictures further on are made meanwhile
+        shown, blank = drawn_pictures(page.view)
+        assert blank == 0 and shown and page.view.visible_range() == first_last
+    assert thumbs.stats()["images"] <= len(shown) + 30  # and what is off the screen was let go
+
+
+def test_an_image_takes_the_memory_it_is_counted_as(window: Any) -> None:
+    """The limit that was chosen has to be true for the process, not only for the sums."""
+    if not Path("/proc/self/status").exists():
+        pytest.skip("memory use is only looked up on Linux")
+
+    def resident() -> int:
+        return next(int(line.split()[1]) * 1024 for line in Path("/proc/self/status").read_text().splitlines() if line.startswith("VmRSS"))
+
+    width, height, count = 184, 138, 400
+    make = window.ctx.thumbs._make_image
+    images = [make(b"P6\n%d %d\n255\n" % (width, height) + os.urandom(width * height * 3), width, height) for _ in range(20)]
+    before = resident()
+    images += [make(b"P6\n%d %d\n255\n" % (width, height) + os.urandom(width * height * 3), width, height) for _ in range(count)]
+    assert all(images) and len(images[0].get(3, 3)) == 3
+    assert resident() - before < 1.6 * count * width * height * 4  # (it was three times as much)
+
+
+def test_asking_for_one_picture_that_was_left_alone_fetches_that_one_only(tmp_path: Path, window: Any, usb: None,
+                                                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    from duplio.vfs import local
+
+    root = tmp_path / "synchronised"
+    make_pictures(root, 3)
+    monkeypatch.setattr(local, "_is_offline", lambda _st: True)  # the files are only in the cloud
+    page = open_folder(window, root)
+    wait(window, lambda: prefetch_done(window))
+    wait(window, lambda: all(window.ctx.thumbs.reason(i.tile) == "online-only" for i in page.shown))
+    page.painter.fetch_this(page.shown[1].tile)
+    wait(window, lambda: len(drawn_pictures(page.view)[0]) == 1)
+    pump(window, timeout=0.5)
+    assert drawn_pictures(page.view)[0] == {f"img:{page.shown[1].tile.picture_key}"} and window.ctx.previews.stats.fetched == 1
+
+
+def test_a_filter_or_another_order_is_what_the_background_fetch_goes_by(tmp_path: Path, window: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "drive"
+    make_pictures(root, 80)
+    drive = CloudDrive(monkeypatch, tmp_path, seconds=0.05)
+    page = open_folder(window, root)
+    wait(window, lambda: len(drive.downloads) >= 4)
+    page.filter_var.set("IMG_07")
+    wait(window, lambda: window.ctx.prefetcher.status().total == 10)
+    wait(window, lambda: prefetch_done(window))
+    assert set(range(70, 80)) <= set(drive.downloads) and len(drive.downloads) < 40  # what was looked for came first
+    page.filter_var.set("")
+    wait(window, lambda: window.ctx.prefetcher.status().total == 80 and prefetch_done(window))
+    assert sorted(drive.downloads) == list(range(80))  # then the rest, and nothing twice
+
+
+def test_a_picture_the_screen_gave_up_on_appears_when_the_background_fetch_gets_it(tmp_path: Path, window: Any, usb: None) -> None:
+    root = tmp_path / "pics"
+    make_pictures(root, 3)
+    page = open_folder(window, root)
+    wait(window, lambda: prefetch_done(window) and len(drawn_pictures(page.view)[0]) == 3)
+    tile = page.shown[1].tile
+    window.ctx.thumbs.clear_images()
+    window.ctx.thumbs._reasons[tile.picture_key] = "the picture could not be read (the drive was gone)"
+    page.view.redraw_all()
+    wait(window, lambda: len(drawn_pictures(page.view)[0]) == 3)  # it is in the buffer by now, so it is shown after all
+    assert not window.ctx.thumbs.reason(tile)
+
+
+@pytest.mark.parametrize("where", ["browse", "compare"])
+def test_the_right_click_menu_offers_to_fetch_a_picture_or_a_movie(tmp_path: Path, window: Any, monkeypatch: pytest.MonkeyPatch, where: str) -> None:
+    from types import SimpleNamespace
+
+    from duplio.gui import actions
+
+    a, b = make_demo_folders(tmp_path)
+    Dialogs(window.ctx)
+    if where == "browse":
+        page = open_folder(window, a)
+        tiles, handler, painter = [i.tile for i in page.shown if i.tile is not None], page._context, page.painter
+    else:
+        page = page_for(window, "compare", a, b)
+        page.run()
+        wait(window, lambda: page.diff is not None)
+        page.chip_bar.select("only-a")
+        pump(window, timeout=0.3)
+        tiles, handler, painter = [r.left for r in page.pairs.rows if r.left is not None], page.pairs._context, page.pairs.painter
+    offered: list[Any] = []
+    monkeypatch.setattr(actions, "context_menu", lambda ctx, tile, x, y, extra=None, fetch=None, on_star=None: offered.append(fetch))
+    asked: list[Any] = []
+    monkeypatch.setattr(painter, "thumbs", SimpleNamespace(
+        forget_reason=lambda tile: None, peek=lambda tile, box: None, reason=lambda tile: "",
+        request=lambda tile, box, ready, **kw: asked.append((tile.name, kw["allow_download"], kw["allow_online_only"]))))
+    for kind in ("picture", "video"):
+        tile = next(t for t in tiles if t.kind == kind)
+        handler((f"tile:{tile.key}",), SimpleNamespace(x_root=0, y_root=0))
+        asked.clear()
+        offered[-1]()
+        assert (tile.name, True, True) in asked and all(rest[1:] == (None, False) for rest in asked if rest[0] != tile.name)

@@ -61,6 +61,20 @@ def test_only_the_computers_own_disks_are_internal() -> None:
     assert not Capabilities(kind=MediaKind.LOCAL, virtual=True).internal  # a cloud drive that calls itself local
 
 
+@pytest.mark.parametrize(
+    ("fstype", "source", "mount", "virtual"),
+    [("fuse.tresorit", "tresorit", "/home/me/Tresorit Drive", True), ("fuse.some-cloud", "/dev/fuse", "/home/me/Cloud", True),
+     ("macfuse", "SomeDrive@macfuse0", "/Users/me/Drive", True), ("osxfuse", "drive", "/Volumes/Drive", True),
+     ("fuse.gocryptfs", "/home/me/.vault", "/home/me/vault", False), ("fuse.mergerfs", "a:b", "/pool", False),
+     ("fuse.ntfs-3g", "/dev/sda3", "/data", False), ("fuseblk", "/dev/sda3", "/data", False), ("macfuse", "/dev/disk4s1", "/Volumes/USB", False)],
+)  # fmt: skip
+def test_a_drive_that_is_a_program_is_a_cloud_drive_unless_it_is_known_to_be_local(fstype: str, source: str, mount: str, virtual: bool) -> None:
+    caps = classify(MountEntry(mount, fstype, source), mount + "/x.jpg")
+    assert caps.virtual is virtual and not caps.keeps_downloads
+    if virtual:
+        assert not caps.internal and caps.read_cost == 2 and "/dev/" not in caps.label
+
+
 def test_a_usb_hard_disk_is_removable_not_the_internal_hard_disk(monkeypatch: pytest.MonkeyPatch) -> None:
     from duplio.vfs import mounts
 

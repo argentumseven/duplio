@@ -12,6 +12,7 @@ from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
+from functools import cached_property
 
 from duplio.compare.diff import DiffItem, DiffResult, Kind
 from duplio.compare.model import DuplicateGroup
@@ -64,7 +65,7 @@ class Tile:
     def key(self) -> str:
         return f"{self.entry.root}:{self.entry.id}"
 
-    @property
+    @cached_property
     def picture_key(self) -> str:
         """Names this picture of this version of this file, whichever scan the tile came from (``key`` only means something
         inside one scan: the numbers start again at the next one). Empty for a file that has no picture."""
@@ -87,7 +88,7 @@ class Tile:
     def size(self) -> int:
         return self.entry.size
 
-    @property
+    @cached_property
     def kind(self) -> str:
         return file_kind(self.name)
 
@@ -112,7 +113,7 @@ class Tile:
         """The file's address in the form the rest of Duplio takes (it names the same file in any later session)."""
         return self.root.backend.uri(self.entry.path)
 
-    @property
+    @cached_property
     def preview_item(self) -> PreviewItem | None:
         if self.kind not in (PICTURE, VIDEO):  # a movie gets a picture too: its cover, or a frame taken by ffmpeg
             return None

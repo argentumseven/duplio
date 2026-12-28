@@ -64,6 +64,7 @@ class Capabilities:
     fstype: str = ""
     windows_names: bool = False  # NTFS/FAT/SMB/Android rules: no ``<>:"|?*``, no trailing dots, reserved names
     virtual: bool = False  # a cloud or virtual drive: listing may be cached locally, reading may download the file
+    keeps_downloads: bool = False  # reading a cloud-only file here leaves the whole file on this computer's disk
     volume: str = ""  # the volume's own name, where the system reports one
 
     def with_(self, **changes: object) -> Capabilities:

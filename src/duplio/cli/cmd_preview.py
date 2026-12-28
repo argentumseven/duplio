@@ -135,6 +135,7 @@ def previews_warm(location: str, limit: int, download: bool, online_only: bool) 
     for what, count in outcome.most_common():
         table.add_row(t(what), f"{count:,}")
     app.console.print(table)
+    service.flush()  # so the count below is of what is on the disk
     for kind, files, size, path in service.storage_summary():
         app.console.print(Text(f"cache ({kind}): {files:,} pictures, {human_size(size)} in {path}", style="dim"))
     if service.settings.keep == "session":

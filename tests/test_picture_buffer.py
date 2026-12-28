@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -173,7 +174,7 @@ def test_a_full_disk_does_not_lose_a_picture_that_was_just_fetched(folder: Any) 
     def broken(*_a: Any, **_k: Any) -> None:
         raise OSError(28, "No space left on device")
 
-    store.warm.put = broken  # type: ignore[method-assign]
+    store.warm.put_many = broken  # type: ignore[method-assign]
     got = svc.get(items[0])
     assert got.thumb.data and svc.stats.not_kept == 1
     svc.close()
@@ -321,17 +322,54 @@ def test_an_almost_full_disk_stops_the_fetch() -> None:
     pre.close()
 
 
-def test_a_drive_that_stops_answering_stops_the_fetch_with_a_reason() -> None:
-    def fail(item: Any) -> None:
+def test_a_drive_that_stops_answering_is_waited_for_and_the_fetch_goes_on_when_it_is_back() -> None:
+    there = {"now": False}
+
+    def drive(item: Any) -> None:
+        if not there["now"]:
+            raise OSError("connection reset")
+
+    previews = FakePreviews(FakeStore(), drive)
+    pre = FolderPrefetcher(previews, workers=1, max_failures_in_a_row=5, wait_for_drive=(0.2, 60.0))
+    pre.start(fake_items(30))
+    assert wait_until(lambda: pre.status().state == "waiting")
+    status = pre.status()
+    assert previews.calls == 5 and "stopped answering" in status.reason and status.retry_in > 0  # it does not keep hammering
+    assert wait_until(lambda: previews.calls == 10 and pre.status().state == "waiting")  # tried again: still gone, now for longer
+    there["now"] = True
+    pre.resume()  # "Try now"
+    assert wait_until(lambda: finished(pre))
+    assert pre.status().state == "finished" and pre.status().fetched == 30 and pre.status().failed == 0
+    pre.close()
+
+
+def test_a_drive_that_never_comes_back_stops_the_fetch_with_a_reason() -> None:
+    def gone(item: Any) -> None:
         raise OSError("connection reset")
 
-    previews = FakePreviews(FakeStore(), fail)
-    pre = FolderPrefetcher(previews, workers=1, max_failures_in_a_row=5)
+    previews = FakePreviews(FakeStore(), gone)
+    pre = FolderPrefetcher(previews, workers=1, max_failures_in_a_row=5, wait_for_drive=(0.02, 0.02))
     pre.start(fake_items(30))
     assert wait_until(lambda: finished(pre))
+    assert pre.status().state == "stopped" and "stopped answering" in pre.status().reason and previews.calls == 15
+    pre.close()
+
+
+def test_pictures_that_did_not_come_through_are_tried_again_after_the_rest() -> None:
+    order: list[str] = []
+
+    def moody(item: Any) -> None:
+        order.append(item.name)
+        if (item.name in ("p2.jpg", "p5.jpg") and order.count(item.name) < 3) or item.name == "p7.jpg":
+            raise OSError("no answer this time")
+
+    previews = FakePreviews(FakeStore(), moody)
+    pre = FolderPrefetcher(previews, workers=1, try_again=(0.02, 0.02, 0.02))
+    pre.start(fake_items(10))
+    assert wait_until(lambda: finished(pre))
+    assert order[:10] == [f"p{n}.jpg" for n in range(10)] and order[10:13] == ["p2.jpg", "p5.jpg", "p7.jpg"]
     status = pre.status()
-    assert status.state == "stopped" and "stopped answering" in status.reason and status.failed == 5
-    assert previews.calls == 5  # it did not keep hammering a drive that is gone
+    assert status.state == "finished" and status.fetched == 9 and status.failed == 1 and order.count("p7.jpg") == 4  # one is really broken
     pre.close()
 
 
@@ -375,23 +413,94 @@ def test_pause_resume_stop_and_a_new_folder_replaces_the_old_run() -> None:
     pre.close()
 
 
-def test_moving_the_viewer_reorders_what_is_left() -> None:
-    gate = threading.Event()
-    seen: list[str] = []
+def test_the_fetch_goes_on_from_where_the_viewer_is_then_from_the_beginning_for_what_is_missing() -> None:
+    steps, seen = threading.Semaphore(0), []
 
-    def hold(item: Any) -> None:
-        seen.append(item.name)
-        gate.wait(5)
+    def one_at_a_time(item: Any) -> None:
+        seen.append(int(item.name[1:-4]))
+        assert steps.acquire(timeout=10)
 
-    previews = FakePreviews(FakeStore(), hold)
+    def go(count: int) -> None:
+        upto = len(seen) + count
+        for _ in range(count):
+            steps.release()
+        assert wait_until(lambda: len(seen) == upto or finished(pre))
+
+    previews = FakePreviews(FakeStore(), one_at_a_time)
     pre = FolderPrefetcher(previews, workers=1)
     pre.start(fake_items(20), first=0)
-    assert wait_until(lambda: len(seen) == 1)  # busy with p0
-    pre.move_to(15)
+    assert wait_until(lambda: seen == [0])
+    go(2)
+    pre.move_to(12)  # scrolled down
+    go(3)
+    assert seen == [0, 1, 2, 12, 13, 14]
+    pre.move_to(6)  # back up a little
+    go(2)
+    assert seen[6:] == [6, 7]
+    pre.move_to(13)  # and down again, to where some are there already: on with the first missing one
+    go(30)
+    assert seen[8:] == [15, 16, 17, 18, 19, 3, 4, 5, 8, 9, 10, 11]  # to the end, and then what is missing from the beginning
+    assert pre.status().state == "finished" and pre.status().fetched == 20
+    pre.close()
+
+
+def test_a_long_read_for_a_place_the_viewer_has_left_is_let_go_and_comes_back_in_its_turn() -> None:
+    order: list[str] = []
+    big = threading.Event()
+
+    class Previews(FakePreviews):
+        def get(self, item: Any, *, cancel: Any, **_kw: Any) -> None:
+            order.append(item.name)
+            if item.name == "p0.jpg" and not big.is_set():
+                while True:  # fifty megabytes, block by block
+                    cancel.check()
+                    time.sleep(0.005)
+
+    pre = FolderPrefetcher(Previews(FakeStore()), workers=1)
+    pre.start(fake_items(400))
+    assert wait_until(lambda: order == ["p0.jpg"])
+    pre.move_to(0)  # nobody went anywhere
+    time.sleep(0.05)
+    assert order == ["p0.jpg"]
+    big.set()
+    pre.move_to(390)
+    assert wait_until(lambda: finished(pre))
+    assert order[1:12] == [*(f"p{n}.jpg" for n in range(390, 400)), "p0.jpg"] and len(order) == 401
+    assert pre.status().fetched == 400
+    pre.close()
+
+
+def test_a_picture_that_is_being_fetched_for_the_screen_is_passed_over() -> None:
+    order: list[str] = []
+
+    class Previews(FakePreviews):
+        busy = {"p0.jpg", "p2.jpg"}
+
+        def fetching(self, item: Any) -> bool:
+            return item.name in self.busy
+
+        def get(self, item: Any, **_kw: Any) -> None:
+            order.append(item.name)
+            if len(order) == 4:
+                self.busy = set()  # the screen has them now
+
+    pre = FolderPrefetcher(Previews(FakeStore()), workers=1)
+    pre.start(fake_items(6))
+    assert wait_until(lambda: finished(pre))
+    assert order == ["p1.jpg", "p3.jpg", "p4.jpg", "p5.jpg", "p0.jpg", "p2.jpg"]
+    pre.close()
+
+
+def test_a_run_that_was_paused_on_its_last_picture_finishes_when_it_goes_on() -> None:
+    gate = threading.Event()
+    pre = FolderPrefetcher(FakePreviews(FakeStore(), lambda _item: gate.wait(5)), workers=1)
+    pre.start(fake_items(1))
+    assert wait_until(lambda: pre._active != {})
+    pre.pause()
     gate.set()
-    assert wait_until(lambda: pre.status().state == "finished")
-    # from the new position on to the end, and then back to what was left behind
-    assert seen[1:] == [f"p{n}.jpg" for n in (*range(15, 20), *range(1, 15))]
+    assert wait_until(lambda: pre.status().handled == 1) and pre.status().state == "paused"
+    pre.resume()
+    assert pre.status().state == "finished"
     pre.close()
 
 
@@ -404,7 +513,7 @@ class Master:
 @pytest.fixture
 def pictures(folder: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
     root, _items, reg = folder
-    monkeypatch.setattr(Thumbnailer, "_make_image", lambda self, ppm: ("image", len(ppm)))
+    monkeypatch.setattr(Thumbnailer, "_make_image", lambda self, ppm, _w, _h: ("image", len(ppm)))
     svc = service()
     tiles = []
     inventory = scan(make_roots([(reg.open(str(root)), RootRole.NORMAL)]), ScanFilter(min_size=0))
@@ -509,8 +618,128 @@ def test_read_ahead_waits_for_what_is_on_screen(pictures: Any) -> None:
             thumbs.request(tile, 60, ready)  # what the person is looking at, queued later
         gate.set()
         assert wait_until(lambda: (thumbs.pump() or True) and len(got) == 7)
-        assert order[1:3] == [tiles[2].name, tiles[1].name]  # the visible ones first (newest first), then the read-ahead
-        assert set(order[3:]) == {t.name for t in tiles[10:14]}
+        assert order[1:] == [t.name for t in (*tiles[1:3], *tiles[10:14])]  # the visible ones first, then the read-ahead, each in order
     finally:
         gate.set()
         thumbs.close()
+
+
+class Pictures:
+    """A preview service that notes what it is asked for, in order, and waits to be let on."""
+
+    def __init__(self) -> None:
+        self.order: list[str] = []
+        self.gate = threading.Event()
+        self.here: set[str] | None = None  # pictures that can be had at once (None: all of them)
+        self.fail: dict[str, int] = {}  # how many times to fail a picture first
+
+    def quick(self, item: PreviewItem) -> bool:
+        return self.here is None or item.name in self.here
+
+    def get(self, item: PreviewItem, *, cancel: Any, **_kw: Any) -> Any:
+        self.order.append(item.name)
+        while not self.gate.is_set():
+            cancel.check()
+            time.sleep(0.005)
+        if self.fail.get(item.name, 0) > 0:
+            self.fail[item.name] -= 1
+            raise OSError("the cloud did not answer")
+        return SimpleNamespace(thumb=thumb(1))
+
+
+@pytest.fixture
+def screen(folder: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+    root, _items, reg = folder
+    monkeypatch.setattr(Thumbnailer, "_make_image", lambda self, ppm, _w, _h: ("image", len(ppm)))
+    monkeypatch.setattr("duplio.gui.thumbs.make_ppm", lambda _thumb, _box: (b"P6", 10, 10))
+    inventory = scan(make_roots([(reg.open(str(root)), RootRole.NORMAL)]), ScanFilter(min_size=0))
+    tiles = [Tile(0, e, inventory.roots[0]) for e in sorted(inventory.entries, key=lambda e: e.rel)]
+    service = Pictures()
+    thumbs = Thumbnailer(Master(), service, workers=1)  # type: ignore[arg-type]
+    yield service, thumbs, tiles
+    service.gate.set()
+    thumbs.close()
+    reg.close()
+
+
+def test_the_screen_is_filled_from_the_top_and_what_was_scrolled_past_is_not_fetched(screen: Any) -> None:
+    service, thumbs, tiles = screen
+    window = {"rows": (0, 3)}
+    got: list[str] = []
+
+    def ask(n: int) -> None:
+        def place() -> tuple[int, int]:
+            first, last = window["rows"]
+            return (2, first - n) if n < first else (0 if n < last else 1, n)
+
+        thumbs.request(tiles[n], 60, lambda key, image, why: got.append(key), wanted=lambda: window["rows"][0] - 3 <= n < window["rows"][1] + 3,
+                       place=place)
+
+    for n in range(5):
+        ask(n)
+    assert wait_until(lambda: service.order == [tiles[0].name])  # one worker, busy with the first
+    window["rows"] = (20, 23)  # a jump: rows 18 and 19 are drawn too, just above the screen, and 23 and 24 just below it
+    service.here = set()
+    for n in range(18, 25):
+        ask(n)
+    thumbs.pump()  # what is being read for a place nobody sees any more is let go
+    assert wait_until(lambda: service.order == [tiles[0].name, tiles[20].name])
+    service.gate.set()
+    assert wait_until(lambda: (thumbs.pump() or True) and len(got) == 5)
+    assert service.order[1:] == [tiles[n].name for n in (20, 21, 22, 23, 24)]  # the screen from the top, then onward; nothing from before
+    time.sleep(0.3)
+    assert len(service.order) == 6  # the rows above are not worth a slow drive's time now ...
+    window["rows"] = (18, 21)
+    assert wait_until(lambda: (thumbs.pump() or True) and len(got) == 7)  # ... until they come into view
+    assert service.order[6:] == [tiles[18].name, tiles[19].name]
+
+
+def test_a_picture_the_drive_failed_to_give_is_asked_for_again_by_itself(screen: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    from duplio.gui.thumbs import RETRYING
+
+    service, thumbs, tiles = screen
+    monkeypatch.setattr(Thumbnailer, "TRY_AGAIN", (0.02, 0.02))
+    service.gate.set()
+    service.fail = {tiles[0].name: 2, tiles[1].name: 99}
+    got: dict[str, list[tuple[Any, str]]] = {}
+    for tile in tiles[:2]:
+        thumbs.request(tile, 60, lambda key, image, why: got.setdefault(key, []).append((image, why)))
+    first, second = tiles[0].picture_key, tiles[1].picture_key
+    assert wait_until(lambda: (thumbs.pump() or True) and len(got.get(first, [])) == 3 and len(got.get(second, [])) == 3)
+    assert [why for _image, why in got[first]] == [RETRYING, RETRYING, ""] and got[first][-1][0] is not None  # it came in the end
+    assert got[second][-1][0] is None and "could not be read" in got[second][-1][1]  # this one never did, and it says so
+    asked = len(service.order)
+    thumbs.request(tiles[1], 60, lambda key, image, why: got[key].append((image, why)))
+    thumbs.pump()
+    assert len(service.order) == asked and "could not be read" in got[second][-1][1]  # it is not asked for for ever
+    thumbs.forget_reason(tiles[1])
+    thumbs.request(tiles[1], 60, lambda key, image, why: None)  # the person asks: then it is
+    assert wait_until(lambda: (thumbs.pump() or True) and len(service.order) > asked)
+
+
+def test_a_picture_drawn_again_while_its_next_try_is_due_gets_the_answer_in_its_new_place(screen: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    service, thumbs, tiles = screen
+    monkeypatch.setattr(Thumbnailer, "TRY_AGAIN", (0.15,))
+    service.gate.set()
+    service.fail = {tiles[0].name: 1}
+    old, new = [], []
+    there = {"old": True}
+    thumbs.request(tiles[0], 60, lambda key, image, why: old.append(image), wanted=lambda: there["old"])
+    assert wait_until(lambda: (thumbs.pump() or True) and old == [None])
+    there["old"] = False  # the window was made wider: the picture sits in another row now
+    thumbs.request(tiles[0], 60, lambda key, image, why: new.append(image))
+    assert new == [None] and len(service.order) == 1  # not asked at once: the drive just failed
+    assert wait_until(lambda: (thumbs.pump() or True) and len(new) == 2) and new[1] is not None and old == [None]
+
+
+def test_an_image_on_the_screen_is_never_thrown_away_to_make_room(screen: Any) -> None:
+    service, thumbs, tiles = screen
+    service.gate.set()
+    shown = {("image", 2)}
+    thumbs._in_use = lambda image: image in shown  # type: ignore[method-assign]
+    thumbs._image_budget = 2000  # room for two of these
+    request_all(thumbs, tiles[:6])
+    assert thumbs.stats()["images"] == 6  # all six are being looked at
+    shown.clear()  # scrolled on
+    request_all(thumbs, tiles[6:7])
+    assert thumbs.stats()["images"] == 2 and thumbs.peek(tiles[6], 60) is not None

@@ -174,8 +174,9 @@ file (a clash is kept under a new name), every copy is read back and compared, r
 the void, and *History & undo* reverses a whole action.
 
 **Pictures.** The thumbnail is the small preview already inside each photo (or Duplio's own decoder of it), so a phone or a
-NAS is not made to send whole photos. Pictures from USB, network, phone and cloud drives are remembered (between runs by default; the computer's own disk keeps none, and
-Ctrl+Shift+M and Ctrl+Shift+D empty the memory and disk buffers); a file that exists only in the cloud shows a cloud symbol and is not downloaded unless you right-click it and
+NAS is not made to send whole photos. Pictures from USB, network, phone and cloud drives are fetched once and remembered,
+also between runs; pictures on the computer's own disk are not copied anywhere. A file of a synchronised folder that exists
+only in the cloud shows a cloud symbol and is not downloaded unless you right-click it and
 ask. Double-click a picture to open the file; right-click for *Show in its folder*, *Copy its address* and more. Pillow
 makes the thumbnails faster when it is installed, but is not required.
 
@@ -252,45 +253,50 @@ slow part: a 6 MB photo has to cross the link just to draw a thumbnail. Duplio a
 5. **Identical copies are one picture.** For a group of identical files, the picture comes from the cheapest copy: one
    already cached, then one that is not cloud-only, then the faster drive, then the smaller file.
 
-Which drives are kept on disk? `duplio drives` shows how every drive was recognised. In the default `auto` mode pictures
-are kept on disk only for storage that is **not the computer's own disk**: network and SMB/SFTP/WebDAV/FTP drives, phones
-and cameras, USB sticks, USB hard disks and cards (Windows reports a USB hard disk as a fixed disk, so Duplio asks which
-bus it hangs on), optical media, and cloud or virtual drives (Windows placeholder files, macOS "dataless" files,
-OneDrive/iCloud/Dropbox/Google Drive/Tresorit-style drives). The internal SSD or hard disk is read directly each time and
-nothing is written for it: the window still holds the finished pictures of the folder on screen in memory. *Keep pictures
-on disk for → every drive* (`--mode always`) widens that to the internal disk too.
+Which drives count as remote? `duplio drives` shows how every drive was recognised. In the default `auto` mode pictures are
+fetched ahead and kept only for storage that is **not the computer's own disk**: network and SMB/SFTP/WebDAV/FTP drives,
+phones and cameras, USB sticks, USB hard disks and cards (Windows reports a USB hard disk as a fixed disk, so Duplio asks
+which bus it hangs on), optical media, and cloud or virtual drives (Tresorit, OneDrive, iCloud, Dropbox, Google Drive, any
+drive that is really a program). A cloud drive may call itself an ordinary local disk, so Duplio also **measures**: when the
+pictures of a "local" disk keep taking longer than about an eighth of a second each to arrive, it is treated as the remote
+drive it is, from then on. Pictures on the internal SSD or hard disk are made as you look at them and are **copied nowhere**,
+neither to memory nor to disk: a copy would only be a duplicate and would not make them any quicker. *Keep pictures on disk
+for → every drive* (`--mode always`) widens the keeping to the internal disk too.
 
-**Cloud-only files are never fetched unasked.** A file that exists only in the cloud (the drive lists it but has not
-downloaded it) is detected from its file attributes, and previewing it would download it. Duplio waits: `f` in the review
-screen, `--online-only`, or `duplio previews settings --online-only` allow it.
+**Cloud-only files on this computer's disk are never fetched unasked.** In a synchronised folder (OneDrive, iCloud, Dropbox) a
+file may be only a placeholder; reading it would put the whole file on your disk and leave it there. Duplio waits: `f` in the
+review screen, `--online-only`, or `duplio previews settings --online-only` allow it. On a cloud drive **of its own**, such as
+Tresorit Drive, every file is in the cloud and Duplio leaves none behind, so its pictures are fetched like those of any remote
+drive. (The cloud program may keep the files it handed over in a cache of its own for a while. Duplio has no say in that, but
+it never opens a movie over 64 MB there unless you ask for it.)
 
-**What is kept, and for how long.** In the window, pictures from USB, network, phone and cloud drives are kept **between
-runs**, in Duplio's cache folder (first held in memory, see "Memory first, then disk" below), so coming back to a folder tomorrow (or after closing the program) costs nothing. A picture
-nobody has looked at for 60 days is let go (Settings, or `--keep-days`). The buffer on disk may grow to 4 GB by default (the
-sizes in Settings run from 1 GB to 128 GB), which is only a ceiling: nothing is reserved, and when it is reached the pictures
-nobody has looked at for the longest go first, never the folder you are looking at. The pictures are stored **unencrypted**: a zero-knowledge drive such as Tresorit keeps your files encrypted so
-that only your devices see them, and a thumbnail cache on disk is a plain copy of a small part of them. If that matters to
-you, choose *until Duplio closes* in Settings (or `--keep session`), and the pictures live in a private temporary folder
-that is deleted on exit.
+**What is kept, and for how long.** A picture from a remote drive is held in **memory** while Duplio is open, up to a limit
+(Settings → *Memory for pictures*), and is **saved on this computer** about a second after it arrives, up to another limit
+(*Picture buffer on disk, up to*). So scrolling back costs nothing, coming back tomorrow costs nothing, and nothing is lost
+when the program is closed, killed or the computer goes down. Both are only small pictures (1 to 4 MB per hundred).
+
+- *Memory:* a quarter of the limit (at most 512 MB) is for the finished images being drawn and the rest for the small compressed
+  pictures. When it is full, the ones looked at longest ago leave; the folder on screen is never pushed out to make room for
+  itself, so the part nearest where you are looking stays.
+- *Disk:* 4 GB by default (Settings offers 1 to 128 GB), and **never more than a quarter of the disk's free space**, whatever is
+  chosen; as the disk fills up, the buffer gives room back. Nothing is reserved. When it is full, the pictures nobody has
+  looked at for the longest go first, never the folder you are looking at. A picture nobody has looked at for 60 days is let go
+  (Settings, or `--keep-days`).
+
+The saved pictures are **unencrypted**: a zero-knowledge drive such as Tresorit keeps your files encrypted so that only your
+devices see them, and a thumbnail cache on disk is a plain copy of a small part of them. If that matters to you, choose *until
+Duplio closes* in Settings (or `--keep session`): then pictures stay in memory, the disk only takes what memory has no room
+for, in a private temporary folder, and that is deleted on exit.
 
 ```bash
 duplio previews settings --keep persistent --max-size 32GB --keep-days 90   # stored UNENCRYPTED in Duplio's cache folder
 duplio previews stats                                       # how big is it?
-duplio previews clear                                       # delete every saved picture (the window: see "Emptying the buffers")
+duplio previews clear                                       # delete every saved picture (in the window: see "Emptying the buffers")
 duplio previews warm sftp://me@nas/photos/trip              # fetch a folder's pictures in advance (or overnight)
 ```
 
 The saved index holds no file names (entries are looked up by a hash of the drive, path, size and modification time), and a
 file that changes gets a new key, so an edited photo is never shown as its old self.
-
-**Memory first, then disk.** The picture buffer has two tiers and a picture is in one of them, not both. A picture that has
-been fetched is held in **memory** while there is room (Settings → *Memory for pictures*). Only when memory is full do the next
-ones go to the **disk buffer** (Settings → *Picture buffer on disk, up to*), and when the disk buffer is full its oldest are let
-go to make room for the ones coming in. Memory is shared out by the window: a quarter of it (at most 512 MB) for the finished
-images being drawn and the rest for the small compressed pictures. The folder on screen is never pushed out to make room for
-itself: when memory is full of it, the next pictures of that folder go to disk and the ones nearest where you are looking
-stay in memory. What is only in memory when Duplio closes is moved to the disk buffer (for up to eight seconds, newest first), so
-it is there next time; if the program is killed instead of closed, what was only in memory is lost and fetched again.
 
 **Emptying the buffers.** In the window, each buffer is emptied by its own key combination, not a button, so it cannot be done
 by a stray click, and both are shown in the key bar along the bottom of every page: **Ctrl+Shift+M** *Clear memory buffer* and
@@ -320,29 +326,26 @@ Open it on a Tresorit, NAS, phone or SFTP folder and move around freely:
 
 - The folder is read in one trip (a WebDAV PROPFIND, an FTP MLSD, an SFTP readdir carry every size and time), and listings
   of slow drives are remembered for five minutes, so Back and Up are instant. *Reload* asks the drive again.
-- Its pictures (for a folder on a USB, network, phone or cloud drive; a folder on the computer's own disk is quick to read
-  and has no buffer on disk, so nothing is fetched ahead) are fetched in the background into a buffer on disk, **in order,
-  starting at the part you are looking at**:
-  on to the end of the folder, and then back to the pictures before it. Scroll or jump to another part and the fetching
-  carries on from there instead, doubling back to what it left behind when it is done. A folder of three thousand photos fills
-  in a few seconds from a local disk; from a remote one it takes as long as the drive needs, and each picture costs the few
-  kilobytes of its embedded preview (or the whole file, once, where it has none). What is on screen is never kept waiting
-  behind this: the background fetch always leaves one read of the drive free.
-- What is on screen is shown from the buffer. If memory runs short the pictures held in memory shrink (never below 48 MB),
-  and any that were let go are made again from the buffer, **never fetched from the drive again**.
-- **Failsafes.** The buffer on disk has a size limit (Settings, 4 GB by default, roughly 1 to 4 MB per hundred pictures) and the
-  picture memory has its own (Automatic: an eighth of the computer's memory, between 192 MB and 1 GB; Settings offers up to 4 GB).
-  Both choices take effect the moment they are made, and the *Buffer* line under the pictures shows how many pictures are in
-  memory and on disk and the memory limit in use; if the computer runs short of memory the limit is cut to a quarter (what no
-  longer fits moves to the disk buffer) and the line says what you chose and why it is less. When the buffer is full, the
-  pictures of other folders that nobody has looked at for the longest are let go to make room; the pictures of the open folder
-  are the last it lets go, and when **this folder alone** fills the buffer, fetching **stops and says so** instead of evicting
-  its own pictures only to fetch them again. Fetching also stops, saying why, when the disk the buffer
-  is on is almost full (under 1 GB free) or when the drive stops answering (25 reads in a row fail). The queues are bounded,
-  so scrolling through a huge folder cannot pile up work. A full disk or damaged cache index never loses a picture that was
-  just fetched or stops the window: the index is simply started again.
-- Cloud-only files are still not downloaded unless you switch on *Fetch pictures of cloud-only files too* in Settings. Some cloud drives
-  download the whole file even for a small read; Duplio reads each file once and keeps the picture, so it happens once.
+- The pictures of a remote folder are fetched in the background **in the order you read**: from the first picture on screen
+  forward to the end of the folder, then round to the beginning for whatever is still missing. Scroll or jump, and the next
+  picture fetched is the first missing one from where you are now; what was being read for the place you left is let go and
+  comes back in its turn. The screen itself always goes first, from the top, and the background always leaves one read of the
+  drive free for it. (On a cloud drive up to four pictures are fetched at a time, because the time goes into waiting for the
+  server.) Each picture costs the few kilobytes of its embedded preview, or the whole file, once, where it has none.
+- A picture that did not come through is **tried again by itself**, and when the drive stops answering, Duplio says so, waits
+  longer and longer between tries, and carries on where it was when the drive is back (*Try now* does not wait).
+- What is on screen stays on screen: an image that is being shown is never thrown away to make room. Images that were let go
+  are made again from the pictures held in memory or saved on disk, **not fetched from the drive again**.
+- **Failsafes.** Memory has its limit (Automatic: an eighth of the computer's memory, between 192 MB and 1 GB; Settings offers up
+  to 4 GB), the disk has its own (see above), both take effect the moment they are chosen, and the line under the folder shows
+  what is in use of each. If the computer runs short of memory the limit is cut to a quarter and the line says so. When **this
+  folder alone** would fill the disk buffer, fetching **stops and says so** instead of throwing its own pictures away only to
+  fetch them again. It also stops, saying why, when this computer's disk has under 2 GB free. The queues are bounded, so
+  scrolling through a huge folder cannot pile up work. A full disk or a damaged index never loses a picture that was just
+  fetched or stops the window: it is written when there is room, and the index is simply started again.
+- Placeholder files of a synchronised folder are not downloaded unless you switch on *Fetch pictures of cloud-only files too* in
+  Settings. Some cloud drives download the whole file even for a small read; Duplio opens each file once and keeps the
+  picture, so it happens once.
 - The pictures from USB, network, phone and cloud drives are kept **between runs** by default (Settings → *Remember
   pictures*), unencrypted, and forgotten after 60 days unused; see "What is kept, and for how long" above.
 

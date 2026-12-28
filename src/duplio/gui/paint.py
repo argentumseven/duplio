@@ -23,7 +23,7 @@ from duplio.gui.model import (
 )
 from duplio.gui.sorting import BrowseItem
 from duplio.gui.style import PALETTE, SIDE_COLOR, Fonts, shorten
-from duplio.gui.thumbs import Thumbnailer
+from duplio.gui.thumbs import RETRYING, Thumbnailer
 from duplio.gui.widgets import VirtualList
 from duplio.util.fmt import format_ns, human_size
 
@@ -44,6 +44,10 @@ RELATION_STYLE = {
 
 def short_reason(reason: str) -> str:
     low = reason.lower()
+    if reason == RETRYING:
+        return "No answer yet\n(trying again)"
+    if "could not be read" in low:
+        return "Could not be\nread"
     if reason == "online-only" or "cloud" in low:
         return "☁\nIn the cloud\n(not downloaded)"
     if "movie" in low and "ffmpeg" in low:
@@ -54,6 +58,8 @@ def short_reason(reason: str) -> str:
         return "Needs the Pillow\nlibrary to show"
     if "small preview" in low or "needs-download" in low or "fetch key" in low:
         return "No small preview\ninside this file"
+    if "right-click" in low:
+        return "Big movie\n(right-click to\nfetch a picture)"
     if "limit" in low or "larger" in low:
         return "Too large to\npreview"
     return "No preview"
@@ -70,6 +76,7 @@ class Painter:
         self.box = box
         self.pad = 12
         self.fetch_online_only = False
+        self._asked_for = ""  # the one picture the person asked for, while the list is drawn again for it
         self.selectable = True  # the sync and import previews have nothing to select
         self.slot_labels = ("Folder A", "Folder B")  # what the empty half of a row says it stands for
 
@@ -91,6 +98,16 @@ class Painter:
         return self.box + 96
 
     # ---- thumbnails -----------------------------------------------------
+    def fetch_this(self, tile: Tile) -> None:
+        """The person asked for this one: read whatever it takes (a file that is only in the cloud, a big movie). The others that
+        were left alone stay so."""
+        self.thumbs.forget_reason(tile)
+        self._asked_for = tile.picture_key
+        try:
+            self.view.redraw_all()
+        finally:
+            self._asked_for = ""
+
     def _thumb(self, tile: Tile, x: int, y: int, row: int, tags: tuple[str, ...], box: int | None = None) -> None:
         """The picture square of a card, with its star."""
         self._picture(tile, x, y, row, tags, box)
@@ -141,9 +158,10 @@ class Painter:
             if ext:
                 c.create_text(x + box - 6, y + box - 6, text=ext, anchor="se", fill=PALETTE["muted"], font=self.fonts.tiny,
                               tags=(*tags, f"ph:{key}"))
-            if not reason or (self.fetch_online_only and reason == "online-only"):
-                self.thumbs.request(tile, box, self._ready, wanted=partial(self.view.in_window, row),
-                                    allow_online_only=self.fetch_online_only)
+            asked = key == self._asked_for
+            if not reason or reason == RETRYING or (self.fetch_online_only and reason == "online-only"):
+                self.thumbs.request(tile, box, self._ready, wanted=partial(self.view.in_window, row), place=partial(self.view.urgency, row),
+                                    allow_download=True if asked else None, allow_online_only=self.fetch_online_only or asked)
             return
         glyph = KIND_GLYPH.get(tile.kind, "")
         if box < 64:  # a small square (the list view): the symbol alone, or the extension alone

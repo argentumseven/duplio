@@ -260,9 +260,10 @@ class CountingBackend(LocalBackend):
         self._guard = threading.Lock()
 
     virtual = False
+    keeps_downloads = False
 
     def capabilities(self, path: str) -> Capabilities:
-        return Capabilities(kind=self.kind, label="Test drive", max_parallel_reads=2, virtual=self.virtual)
+        return Capabilities(kind=self.kind, label="Test drive", max_parallel_reads=2, virtual=self.virtual, keeps_downloads=self.keeps_downloads)
 
     def read_range(self, path: str, offset: int, length: int) -> bytes:
         data = super().read_range(path, offset, length)
@@ -281,6 +282,12 @@ class CountingBackend(LocalBackend):
                 with outer._guard:
                     outer.bytes_read += len(data)
                 return data
+
+            def seek(self, offset: int) -> int:
+                return handle.seek(offset)
+
+            def close(self) -> None:
+                handle.close()
 
             def __enter__(self):  # type: ignore[no-untyped-def]
                 return self
@@ -382,6 +389,158 @@ def test_a_cloud_only_file_is_never_fetched_unasked(tmp_path: Path, dirs: AppDir
         service.get(item)
     assert refused.value.code == "online-only" and backend.bytes_read == 0 and service.stats.skipped_online_only == 1
     assert service.get(item, allow_online_only=True).thumb.source == "embedded"
+    service.close()
+
+
+def test_on_a_cloud_drive_of_its_own_the_cloud_mark_does_not_stop_the_pictures(tmp_path: Path, dirs: AppDirs) -> None:
+    """On a virtual drive (Tresorit Drive, a cloud client's drive letter) everything is in the cloud and reading leaves no copy
+    behind, so its pictures are fetched whether its files carry the mark or not. In a synchronised folder on this computer's disk
+    (OneDrive, iCloud) reading such a file would put all of it on the disk: there it still takes the person's word."""
+    photo_with_exif_thumbnail(tmp_path / "d" / "cloud.jpg")
+    drive = CountingBackend(MediaKind.LOCAL)
+    drive.virtual = True
+    service = PreviewService(dirs)
+    assert service.get(item_for(drive, tmp_path / "d" / "cloud.jpg", offline=True)).thumb.source == "embedded"
+    synchronised = CountingBackend(MediaKind.LOCAL)
+    synchronised.virtual = synchronised.keeps_downloads = True
+    with pytest.raises(Unavailable) as refused:
+        PreviewService(dirs).get(item_for(synchronised, tmp_path / "d" / "cloud.jpg", offline=True))
+    assert refused.value.code == "online-only" and synchronised.bytes_read == 0
+    service.close()
+
+
+def test_a_big_movie_on_a_cloud_drive_is_not_touched_unless_asked_for(tmp_path: Path, dirs: AppDirs, monkeypatch: pytest.MonkeyPatch) -> None:
+    movie = tmp_path / "d" / "holiday.mp4"
+    movie.parent.mkdir(parents=True)
+    movie.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x01" * 3000)
+    looked: list[str] = []
+    monkeypatch.setattr("duplio.preview.service.ffmpeg.find_ffmpeg", lambda _wanted: "ffmpeg")
+    monkeypatch.setattr("duplio.preview.service.ffmpeg.frame_from_file",
+                        lambda _program, path, *_a, **_k: looked.append(path) or jpeg_bytes(picture(64, 48)))
+    drive = CountingBackend(MediaKind.LOCAL)
+    drive.virtual = True
+    service = PreviewService(dirs, PreviewSettings(max_download=2000))
+    with pytest.raises(Unavailable) as refused:
+        service.get(item_for(drive, movie))
+    assert refused.value.code == "too-large" and drive.reads == 0 and drive.bytes_read == 0 and looked == []  # not even opened
+    assert service.get(item_for(drive, movie), allow_download=True).thumb.source == "frame" and looked == [str(movie)]
+    here = CountingBackend(MediaKind.LOCAL)  # on this computer's own disk its size does not matter
+    assert service.get(item_for(here, movie)).thumb.source == "frame"
+    service.close()
+
+
+def test_the_file_is_opened_once_for_a_picture_however_it_is_made(tmp_path: Path, dirs: AppDirs) -> None:
+    """On a cloud drive each opening is a question to the server."""
+    photo_with_exif_thumbnail(tmp_path / "d" / "inside.jpg", padding=300_000)
+    (tmp_path / "d" / "whole.jpg").write_bytes(jpeg_bytes(picture(400, 300)))  # nothing inside: read whole
+    backend = CountingBackend()
+    opened: list[str] = []
+    real = backend.open_read
+    backend.open_read = lambda path: opened.append(Path(path).name) or real(path)  # type: ignore[method-assign,func-returns-value]
+    service = PreviewService(dirs)
+    for name in ("inside.jpg", "whole.jpg"):
+        service.get(item_for(backend, tmp_path / "d" / name))
+    assert opened == ["inside.jpg", "whole.jpg"] and backend.reads == 0
+    service.close()
+
+
+def test_a_drive_that_calls_itself_local_but_answers_like_a_remote_one_is_found_out(tmp_path: Path, dirs: AppDirs,
+                                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("duplio.preview.service._Speeds.SLOW", 0.01)
+
+    class Slow(CountingBackend):
+        def open_read(self, path: str):  # type: ignore[no-untyped-def]
+            time.sleep(0.02)
+            return super().open_read(path)
+
+        def device_key(self, path: str) -> str:
+            return "local:T:"
+
+    backend = Slow(MediaKind.LOCAL)
+    items = []
+    for n in range(8):
+        photo_with_exif_thumbnail(tmp_path / "d" / f"{n}.jpg", seed=n)
+        items.append(item_for(backend, tmp_path / "d" / f"{n}.jpg"))
+    service = PreviewService(dirs)
+    for item in items[:4]:
+        service.get(item)
+    assert not service.is_remote(items[0]) and service.held() == (0, 0)  # a few slow answers prove nothing (a disk may be waking up)
+    service.get(items[4])
+    assert service.is_remote(items[0]) and service.buffer_for(items[0]) is not None
+    assert service.held()[0] == 1 and service.get(items[4]).from_cache  # from this one on its pictures are kept like any remote drive's
+    quick = item_for(CountingBackend(MediaKind.LOCAL), tmp_path / "d" / "0.jpg")
+    assert not service.is_remote(quick)  # the verdict is about that drive only
+    service.close()
+
+
+def test_one_slow_answer_does_not_make_a_disk_remote() -> None:
+    from duplio.preview.service import _Speeds
+
+    speeds = _Speeds()
+    for seconds in (2.0, 0.004, 0.006, 0.003, 1.5, 0.004, 0.005, 0.02, 0.01):  # it woke up, and was busy once
+        speeds.note("disk", seconds, 60_000)
+    assert not speeds.slow("disk")
+    for _ in range(9):
+        speeds.note("big files", 1.0, 60 * 1024 * 1024)  # a second each, but that is what 60 MB take
+    assert not speeds.slow("big files")
+    for _ in range(5):
+        speeds.note("cloud", 0.4, 60_000)
+    assert speeds.slow("cloud")
+
+
+def test_a_kept_picture_is_found_again_when_a_cloud_drive_reports_the_time_a_little_differently(tmp_path: Path) -> None:
+    drive, share = CountingBackend(MediaKind.LOCAL), CountingBackend(MediaKind.NETWORK)
+    drive.virtual = True
+    at = 1_600_000_000_000_000_000
+    one, two, later = (PreviewItem(drive, "/t/a.jpg", 10, at + more, "a.jpg") for more in (0, 123_456_700, 1_000_000_000))
+    assert one.key == two.key != later.key
+    assert PreviewItem(share, "/t/a.jpg", 10, at, "a.jpg").key != PreviewItem(share, "/t/a.jpg", 10, at + 100, "a.jpg").key
+
+
+def test_what_is_on_screen_goes_before_what_is_fetched_ahead(tmp_path: Path, dirs: AppDirs) -> None:
+    """Read-ahead leaves a place free, and a picture that read-ahead was going to fetch moves up when somebody looks at it."""
+    for n in range(8):
+        photo_with_exif_thumbnail(tmp_path / "d" / f"{n}.jpg", seed=n)
+    backend = CountingBackend()  # two reads at a time
+    items = [item_for(backend, tmp_path / "d" / f"{n}.jpg") for n in range(8)]
+    service = PreviewService(dirs)
+    started, gate, lock = [], threading.Event(), threading.Lock()
+    real = service._produce
+
+    def held(item: PreviewItem, *a: object) -> object:
+        with lock:
+            started.append(item.name)
+        gate.wait(10)
+        return real(item, *a)  # type: ignore[arg-type]
+
+    service._produce = held  # type: ignore[method-assign,assignment]
+    def begin(item: PreviewItem, background: bool) -> threading.Thread:
+        thread = threading.Thread(target=lambda: service.get(item, background=background), daemon=True)
+        thread.start()
+        time.sleep(0.05)
+        return thread
+
+    threads = [begin(items[n], True) for n in range(4)]
+    assert started == ["0.jpg"]  # one of the two places; the other is kept for the screen
+    threads.append(begin(items[6], False))
+    assert started == ["0.jpg", "6.jpg"]
+    threads.append(begin(items[3], False))  # read-ahead has it in its queue; now it is on screen
+    gate.set()
+    for thread in threads:
+        thread.join(10)
+    assert started[2] == "3.jpg" and sorted(started) == ["0.jpg", "1.jpg", "2.jpg", "3.jpg", "6.jpg"]  # and nothing was read twice
+    service.close()
+
+
+def test_half_a_file_is_a_failing_drive_not_a_bad_picture(tmp_path: Path, dirs: AppDirs) -> None:
+    whole = tmp_path / "d" / "a.png"
+    whole.parent.mkdir(parents=True)
+    picture(200, 150).save(whole)
+    item = item_for(CountingBackend(), whole)
+    whole.write_bytes(whole.read_bytes()[: item.size // 2])  # the drive hands over only part of it
+    service = PreviewService(dirs)
+    with pytest.raises(OSError, match="only part of the file arrived"):
+        service.get(item)
     service.close()
 
 
@@ -566,8 +725,8 @@ def test_a_photo_with_no_small_preview_is_not_compared_on_a_slow_drive_and_the_u
 
     pytest.importorskip("PIL")
     (tmp_path / "d").mkdir()
-    for name in ("a.jpg", "b.jpg"):
-        (tmp_path / "d" / name).write_bytes(jpeg_bytes(picture(400, 300, seed=5)) + b"\0" * 3_000_000)  # no EXIF thumbnail
+    for n, name in enumerate(("a.jpg", "b.jpg")):  # (of different sizes, so neither has to be read to know it is not a copy of the other)
+        (tmp_path / "d" / name).write_bytes(jpeg_bytes(picture(400, 300, seed=5)) + b"\0" * (3_000_000 + n))  # no EXIF thumbnail
     backend = CountingBackend()
     progress = RecordingProgress()
     result = _similar_run(tmp_path / "d", backend, PreviewService(dirs), progress=progress)
@@ -576,9 +735,9 @@ def test_a_photo_with_no_small_preview_is_not_compared_on_a_slow_drive_and_the_u
     assert any("--similar-full-read" in text and "2" in text for text in progress.warnings())
 
 
-def test_nothing_is_kept_on_disk_for_the_computers_own_disk_only_in_memory(tmp_path: Path, dirs: AppDirs) -> None:
-    """A picture on the internal disk (SSD or hard disk) is quick to make again: it is held in memory while there is room, but no
-    disk buffer is created or written for it."""
+def test_pictures_on_the_computers_own_disk_are_copied_nowhere(tmp_path: Path, dirs: AppDirs) -> None:
+    """A picture on the internal disk (SSD or hard disk) is quick to make again: a copy in memory or in a buffer on that same disk
+    would only be a duplicate."""
     plain = tmp_path / "d" / "plain.jpg"
     plain.parent.mkdir(parents=True)
     plain.write_bytes(jpeg_bytes(picture(400, 300, seed=3)))  # no thumbnail inside: it has to be decoded
@@ -589,12 +748,17 @@ def test_nothing_is_kept_on_disk_for_the_computers_own_disk_only_in_memory(tmp_p
         for name in ("plain.jpg", "camera.jpg"):
             item = item_for(backend, tmp_path / "d" / name)
             assert service.get(item).from_cache is False
-            assert service.get(item).from_cache is True  # held in memory
-            assert service.buffer_for(item) is None  # but there is no disk buffer for it
-        assert service.stats.hits == 2 and service.stats.fetched == 2
-        assert service.held()[0] == 2 and service.stored() == (0, 0) and service.storage_summary() == []
+            assert service.get(item).from_cache is False  # made again
+            assert service.buffer_for(item) is None and service.quick(item) and not service.cached(item)
+        assert service.stats.hits == 0 and service.stats.fetched == 4
+        assert service.held() == (0, 0) and service.stored() == (0, 0) and service.storage_summary() == []
         service.close()
     assert not (dirs.cache / "previews").exists()  # and closing wrote nothing
+
+
+def photo_beside(tmp_path: Path) -> Path:
+    photo_with_exif_thumbnail(tmp_path / "d" / "beside.jpg", seed=9)
+    return tmp_path / "d" / "beside.jpg"
 
 
 @pytest.mark.parametrize("kind", [MediaKind.REMOVABLE, MediaKind.NETWORK, MediaKind.DEVICE, MediaKind.READONLY])
@@ -605,8 +769,8 @@ def test_pictures_from_usb_network_phone_and_optical_drives_are_kept_between_run
     service = PreviewService(dirs)
     service.get(item)
     assert service.buffer_for(item) is not None
-    assert service.held()[0] == 1 and service.stored() == (0, 0)  # in memory first; the disk is for what memory has no room for
-    service.close()  # what is only in memory moves on to the disk when the program closes
+    assert service.held()[0] == 1 and not service.quick(item_for(backend, photo_beside(tmp_path)))  # held; another one would have to be fetched
+    service.close()  # (it was saved, or is now)
     reads = backend.bytes_read
     tomorrow = PreviewService(dirs)
     assert tomorrow.stored()[0] == 1 and tomorrow.held()[0] == 0  # counted even before anything is looked at this run

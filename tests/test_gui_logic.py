@@ -347,7 +347,7 @@ def test_a_picture_from_an_earlier_scan_never_appears_on_a_file_of_the_next(tmp_
         def get(self, item, **_kw):  # type: ignore[no-untyped-def]
             return self.Got(Path(item.path).read_bytes())
 
-    monkeypatch.setattr(Thumbnailer, "_make_image", lambda self, ppm: ("image", ppm))
+    monkeypatch.setattr(Thumbnailer, "_make_image", lambda self, ppm, _w, _h: ("image", ppm))
     thumbs = Thumbnailer(Master(), Previews(), workers=1)  # type: ignore[arg-type]
     try:
         def deliver(tile) -> object:  # type: ignore[no-untyped-def]

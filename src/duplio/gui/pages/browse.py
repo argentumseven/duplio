@@ -1,9 +1,10 @@
 """Browse a folder: any folder, on any drive, as a wall of pictures you can move around freely.
 
-The folder is read once (a remote one in a single trip), its pictures are fetched in the background into a buffer on disk
-(nearest the part you are looking at first) and shown from there, so scrolling back and forth, going up and coming back
-never asks the drive again. How the buffer is kept in bounds, and when it gives up and says so, is described in
-``duplio.gui.prefetch`` and ``duplio.gui.thumbs``.
+The folder is read once (a remote one in a single trip). The pictures of a remote folder are fetched in the background, from the
+first one on screen forward and then round to whatever is missing, held in memory and saved in a buffer on disk, so scrolling back
+and forth, going up and coming back never asks the drive again. Pictures on the computer's own disk are made as they are looked at
+and copied nowhere. How the buffer is kept in bounds, and when it gives up and says so, is described in ``duplio.gui.prefetch``
+and ``duplio.gui.thumbs``.
 """
 
 from __future__ import annotations
@@ -39,9 +40,9 @@ VIEWS = ("Thumbnails", "Details")
 class BrowsePage(Page):
     title = "Browse a folder"
     hints = (("Enter", "open"), ("F", "star"), ("Backspace", "up"), ("F5", "reload"))
-    subtitle = ("Look inside any folder, on this computer, a phone, a NAS, a USB drive or a cloud drive. Pictures from the drives that are "
-                "not this computer's own disk are fetched once, kept in a buffer (in memory first, then on disk), and shown from it, so "
-                "moving around a big remote folder stays quick. Looking changes nothing.")
+    subtitle = ("Look inside any folder, on this computer, a phone, a NAS, a USB drive or a cloud drive. Small pictures from the drives "
+                "that are not this computer's own disk are fetched once and kept, from where you are looking onward, so moving around a "
+                "big remote folder stays quick. Looking changes nothing.")
 
     def __init__(self, master: tk.Misc, ctx: Context) -> None:
         super().__init__(master, ctx)
@@ -54,15 +55,16 @@ class BrowsePage(Page):
         self.item_keys: list[str] = []
         self.by_key: dict[str, BrowseItem] = {}
         self.selected: str | None = None
-        self._ordinal: list[int] = []  # how many pictures come before each shown entry
+        self._pictures: list[PreviewItem] = []  # the pictures and movies among what is shown, in the order shown
+        self._ordinal: list[int] = []  # how many of them come before each shown entry
         self._generation = 0
+        self._ran = -1  # the generation (folder) the background fetch was started for
         self._job: Job | None = None
         self._visible = False
         self._resume_after_hide = False
         self._scroll_after: str | None = None
         self._filter_after: str | None = None
         self._tick_after: str | None = None
-        self._last_far_move = -1
         self._hidden_shown = self.show_hidden
 
         body = tk.Frame(self, bg=PALETTE["bg"])
@@ -186,13 +188,27 @@ class BrowsePage(Page):
         self._remember_view()
         self.painter.box = self.box
         self._apply_view(reset=False)
-        if self.listing is not None:
-            self._start_prefetch()
+        self._new_order()
 
     def _filter_soon(self) -> None:
         if self._filter_after is not None:
             self.after_cancel(self._filter_after)
-        self._filter_after = self.after(200, lambda: self._apply_view(reset=True))
+        self._filter_after = self.after(200, self._filtered)
+
+    def _filtered(self) -> None:
+        self._filter_after = None
+        self._apply_view(reset=True)
+        self._new_order()
+
+    def _new_order(self) -> None:
+        """What is shown, or its order, has changed: the background fetch follows it (if it was fetching at all)."""
+        state = self.ctx.prefetcher.status().state
+        if self.listing is None or state in ("idle", "stopped"):
+            return
+        self._start_prefetch()
+        if state == "paused":
+            self.ctx.prefetcher.pause()
+            self._show_progress()
 
     # ---- going places ------------------------------------------------------------------------------
     def on_show(self) -> None:
@@ -223,7 +239,7 @@ class BrowsePage(Page):
         if self._tick_after is not None:
             self.after_cancel(self._tick_after)
             self._tick_after = None
-        if self.ctx.prefetcher.status().state == "running":
+        if self.ctx.prefetcher.status().state in ("running", "waiting"):
             self.ctx.prefetcher.pause()  # the drive is free for whatever the person does next
             self._resume_after_hide = True
 
@@ -335,7 +351,7 @@ class BrowsePage(Page):
         self.folder_tree.learn(location, listing.dirs)  # the tree needs no second trip to the drive for these
         self.items = items_of(listing, location)
         pictures = [i.tile.preview_item for i in self.items if i.tile is not None and i.tile.preview_item is not None]
-        self.ctx.previews.pin([p for p in pictures if p is not None])  # the buffer keeps this folder's pictures when it must make room
+        self.ctx.previews.pin(pictures)  # the buffer keeps this folder's pictures when it must make room
         self._apply_view(reset=True)
         self._start_prefetch()
         self._set_buttons()
@@ -349,10 +365,11 @@ class BrowsePage(Page):
         self.shown = sort_browse(items, self.sort_field, self.descending, True)
         self.item_keys = [i.tile.key if i.tile is not None else f"d:{i.name}" for i in self.shown]
         self.by_key = dict(zip(self.item_keys, self.shown, strict=True))
-        self._ordinal, seen = [], 0
+        self._ordinal, self._pictures = [], []
         for item in self.shown:
-            self._ordinal.append(seen)
-            seen += 1 if item.tile is not None and item.tile.picture_key else 0
+            self._ordinal.append(len(self._pictures))
+            if item.tile is not None and item.tile.preview_item is not None:
+                self._pictures.append(item.tile.preview_item)
         empty = ("Nothing matches." if text and self.items else
                  "This folder is empty." if self.listing is not None and not self.listing.errors else
                  "The folder could not be read: " + "; ".join(f"{why}" for _p, why in (self.listing.errors if self.listing else [])[:2]))
@@ -399,60 +416,69 @@ class BrowsePage(Page):
         self.summary.configure(text=text, fg=colour)
 
     # ---- pictures: ahead of the viewer and into the buffer ----------------------------------------------------
-    def _preview_items(self) -> list[PreviewItem]:
-        return [i.tile.preview_item for i in self.shown if i.tile is not None and i.tile.preview_item is not None]  # type: ignore[misc]
-
     def _start_prefetch(self) -> None:
+        self._ran = self._generation if self._buffer_store() is not None else -1
         if not self.ctx.settings.previews.prefetch_folder or self.ctx.settings.previews.mode == "off":
             self.ctx.prefetcher.stop("fetching a whole folder is switched off in Settings")
             self._tick()
             return
-        first = self._first_shown()
-        self.ctx.prefetcher.start(self._preview_items(), first=first, allow_online_only=self.fetch_cloud_only)
+        self.ctx.prefetcher.start(self._pictures, first=self._first_shown(), allow_online_only=self.fetch_cloud_only)
         self._tick()
 
+    @property
+    def _per_row(self) -> int:
+        return 1 if self.details else self.painter.browse_columns(self.view.width, self.box)
+
     def _first_shown(self) -> int:
+        """Which picture (counting only pictures and movies) is the first on screen."""
         if not self.shown:
             return 0
         row, _last = self.view.visible_range()
-        index = row if self.details else row * self.painter.browse_columns(self.view.width, self.box)
-        return min(index, len(self.shown) - 1)
+        return self._ordinal[min(row * self._per_row, len(self.shown) - 1)]
 
     def _scrolled(self) -> None:
-        if self._scroll_after is not None:
-            self.after_cancel(self._scroll_after)
-        self._scroll_after = self.after(120, self._settled)
+        if self._scroll_after is None:  # (while the view keeps moving this happens again and again, not only when it stops)
+            self._scroll_after = self.after(120, self._follow)
 
-    def _settled(self) -> None:
-        """The view stopped moving: fetch what is near it first, and make images a few screens ahead and behind."""
+    def _follow(self) -> None:
+        """The view moved: the background fetch goes on from here, and images are made a few screens ahead."""
         self._scroll_after = None
         if not self.shown or self.listing is None:
             return
+        self.ctx.prefetcher.move_to(self._first_shown())
+        self._read_ahead()
+
+    def _read_ahead(self) -> None:
+        """Make images of what is a few screens ahead (and then behind), so scrolling shows them already. Only from pictures that
+        can be had at once: those still on a remote drive are the background fetch's to get, in its own order."""
+        if not self.shown or self.listing is None:
+            return
         first_row, last_row = self.view.visible_range()
-        per_row = 1 if self.details else self.painter.browse_columns(self.view.width, self.box)
-        first = min(first_row * per_row, len(self.shown) - 1)
-        if abs(first - self._last_far_move) > per_row * 2:
-            self._last_far_move = first
-            self.ctx.prefetcher.move_to(self._ordinal[first])
-        span = max(4, (last_row - first_row) * 2)
-        low, high = max(first_row - span, 0), min(last_row + span, math.ceil(len(self.shown) / per_row))
-        wanted = [r for r in range(low, high) if not first_row <= r < last_row]
-        wanted.sort(key=lambda r: -abs(r - (first_row + last_row) // 2))  # nearest last: the queue serves the last first
-        generation = self._generation
+        per_row, span = self._per_row, max(4, (last_row - first_row) * 2)
+        generation, thumbs, previews = self._generation, self.ctx.thumbs, self.ctx.previews
         box = self.painter.DETAIL_BOX if self.details else self.box
+        for row in range(first_row, last_row):
+            for item in self.shown[row * per_row : (row + 1) * per_row]:
+                tile = item.tile
+                if tile is not None and tile.preview_item is not None and thumbs.reason(tile) and previews.cached(tile.preview_item):
+                    thumbs.forget_reason(tile)  # the drive would not give it before, but the background fetch has got it since
+                    thumbs.request(tile, box, self.painter.ready, wanted=partial(self.view.in_window, row), place=partial(self.view.urgency, row))
         budget = 400
-        for r in wanted:
-            for item in self.shown[r * per_row : (r + 1) * per_row]:
-                if item.tile is None or not item.tile.picture_key or budget <= 0:
+        for row in self.view.rows_around(span):
+            for item in self.shown[row * per_row : (row + 1) * per_row]:
+                tile = item.tile
+                if tile is None or tile.preview_item is None or thumbs.peek(tile, box) is not None or thumbs.reason(tile):
                     continue
-                if self.ctx.thumbs.peek(item.tile, box) is None and not self.ctx.thumbs.reason(item.tile):
-                    budget -= 1
-                    self.ctx.thumbs.request(item.tile, box, self.painter.ready, wanted=partial(self._current, generation), background=True)
+                if budget <= 0:
+                    return
+                budget -= 1
+                if previews.quick(tile.preview_item):
+                    thumbs.request(tile, box, self.painter.ready, wanted=partial(self._near, generation, row, span), background=True)
+
+    def _near(self, generation: int, row: int, span: int) -> bool:
+        return generation == self._generation and self.view.near(row, span)
 
     # ---- the status lines -----------------------------------------------------------------------------------------
-    def _current(self, generation: int) -> bool:
-        return generation == self._generation
-
     def _tick(self) -> None:
         if self._tick_after is not None:
             self.after_cancel(self._tick_after)
@@ -460,7 +486,21 @@ class BrowsePage(Page):
         self.folder_tree.sync_places()
         self._show_progress()
         if self._visible:
+            state = self.ctx.prefetcher.status().state
+            if state != "idle":
+                self._read_ahead()  # of what has arrived since the last time
+            elif self._found_out_slow():
+                self._start_prefetch()  # (which ticks, and sets the next one)
+                return
             self._tick_after = self.after(300, self._tick)
+
+    def _found_out_slow(self) -> bool:
+        """A folder that looked like it was on the computer's own disk has turned out to answer like a remote drive (some cloud drives
+        present themselves as ordinary disks): from now on its pictures are fetched ahead and kept, like any remote folder's."""
+        if not self._pictures or self._buffer_store() is None or self._ran == self._generation:
+            return False
+        self.ctx.previews.pin(self._pictures)
+        return True
 
     def _show_progress(self) -> None:
         pre, thumbs = self.ctx.prefetcher, self.ctx.thumbs
@@ -469,22 +509,29 @@ class BrowsePage(Page):
         text, colour, button = "", PALETTE["muted"], ""
         if st.state == "running":
             text, button = f"Fetching pictures: {st.ready:,} of {st.total:,} ready", "Pause"
+            if st.failed:
+                text += f" · {st.failed:,} did not come through and will be tried again"
+        elif st.state == "waiting":
+            text, colour = f"The drive is not answering. Trying again in {math.ceil(st.retry_in)} s ({st.ready:,} of {st.total:,} ready)", PALETTE["warn"]
+            button = "Try now"
         elif st.state == "paused":
             text, button = f"Paused: {st.ready:,} of {st.total:,} pictures ready", "Resume"
         elif st.state == "finished":
             text, colour = f"All {st.total:,} pictures are at hand", PALETTE["ok"]
+            if st.skipped or st.failed:
+                text = f"{st.ready:,} of {st.total:,} pictures are at hand"
             if st.skipped:
-                text += f" ({st.skipped:,} left alone: cloud-only or too large)"
+                text += f" ({st.skipped:,} left alone: cloud-only, too large, or nothing here can show them)"
             if st.failed:
                 text += f" · {st.failed:,} could not be read"
-                colour = PALETTE["warn"]
+                colour, button = PALETTE["warn"], "Try again"
         elif st.state == "stopped":
             text, colour, button = f"Stopped: {st.reason}", PALETTE["warn"], "Try again"
-        elif self.listing is not None and any(i.tile is not None and i.tile.picture_key for i in self.items):
+        elif self.listing is not None and self._pictures:
             if self._buffer_store() is not None:
                 text, button = "Pictures are fetched as you scroll", "Fetch all pictures"
             else:
-                text = "Pictures are made as you scroll"
+                text = "On this computer's own disk: pictures are made as you scroll, and copied nowhere"
         self.fetch_label.configure(text=text, fg=colour)
         self.fetch_button.configure(text=button)
         if button and not self.fetch_button.winfo_ismapped():
@@ -494,25 +541,25 @@ class BrowsePage(Page):
         self.buffer_label.configure(text=self._buffer_text(), fg=PALETTE["warn"] if thumbs.low_memory else PALETTE["muted"])
 
     def _buffer_store(self) -> Any:
-        """The buffer (memory and disk together) for this folder's pictures, or ``None`` when they are not kept on disk (a folder
-        on the computer's own disk)."""
-        items = self._preview_items()
-        return self.ctx.previews.buffer_for(items[0]) if items else None
+        """The buffer (memory and disk together) for this folder's pictures, or ``None`` when they are not kept (a folder on the
+        computer's own disk)."""
+        return self.ctx.previews.buffer_for(self._pictures[0]) if self._pictures else None
 
     def _buffer_text(self) -> str:
         stats = self.ctx.thumbs.stats()
         view = self._buffer_store()
-        text = f"Buffer: in memory {stats['held']:,} pictures, {describe(stats['bytes'])} of {describe(stats['budget'])}"
+        text = f"Memory: {describe(stats['bytes'])} of {describe(stats['budget'])}"
+        if view is not None or stats["held"]:
+            text += f", {stats['held']:,} remote pictures held"
         if stats["low_memory"]:
             text += (f" (you chose {describe(stats['base_budget'])}; the computer is short of memory, so fewer pictures are held "
                      "at once)")
         if view is not None:
             warm = view.warm
-            text += f" · on disk {warm.count:,} pictures, {describe(warm.total_bytes)} of {describe(warm.max_bytes)}"
-            if not warm.persistent:
-                text += " (until Duplio closes; Settings can keep them between runs)"
-        elif self._preview_items():
-            text += " · not kept on disk (this drive is quick to read again)"
+            what = "saved for next time" if warm.persistent else "kept until Duplio closes"
+            text += f" · Disk: {describe(warm.total_bytes)} of {describe(warm.limit)}, {warm.count:,} {what}"
+            if warm.limit < warm.max_bytes:
+                text += f" (you chose {describe(warm.max_bytes)}; the disk has little room, so less of it is used)"
         return text
 
     def buffers_changed(self) -> None:
@@ -526,7 +573,7 @@ class BrowsePage(Page):
         state = pre.status().state
         if state == "running":
             pre.pause()
-        elif state == "paused":
+        elif state in ("paused", "waiting"):
             pre.resume()
         else:
             self._start_prefetch()
@@ -599,13 +646,8 @@ class BrowsePage(Page):
             return
         tile = item.tile
         fetch = None
-        if tile.kind == "picture":
-            def fetch() -> None:
-                self.ctx.thumbs.forget_reason(tile)
-                self.painter.fetch_online_only = True
-                self.view.redraw_all()
-                self.painter.fetch_online_only = self.fetch_cloud_only
-
+        if tile.kind in ("picture", "video"):
+            fetch = partial(self.painter.fetch_this, tile)
         actions.context_menu(self.ctx, tile, event.x_root, event.y_root, None, fetch, self.view.redraw_all)
 
     def _copy(self, text: str) -> None:

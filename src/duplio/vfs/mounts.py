@@ -133,6 +133,14 @@ MOUNTS = MountTable()
 
 _MTP_FUSE = {"jmtpfs", "simple-mtpfs", "go-mtpfs", "mtpfs", "aft-mtp-mount", "android-file-transfer"}
 _NETWORK_FUSE = {"sshfs", "rclone", "s3fs", "davfs", "davfs2", "gcsfuse", "goofys", "curlftpfs", "smbnetfs"}
+# FUSE file systems whose files really are on this computer's disk. Any other FUSE file system is a program that makes files up
+# as they are asked for (Tresorit Drive, pCloud, Google Drive clients...): reading one may download it.
+_LOCAL_FUSE = {
+    "bindfs", "mergerfs", "unionfs", "unionfs-fuse", "aufs", "fuse-overlayfs", "overlayfs", "encfs", "gocryptfs", "cryfs", "securefs",
+    "ntfs-3g", "ntfs", "exfat", "ext2", "ext4", "ltfs", "zfs", "btrfs", "squashfuse", "archivemount", "fuseiso", "lxcfs", "portal", "ciopfs",
+    "posixovl", "snapfuse", "vmware-vmblock", "vmhgfs-fuse",
+}  # fmt: skip
+_MAC_FUSE = {"macfuse", "osxfuse", "osxfusefs", "fusefs", "fuse", "fskit"}
 _NETWORK_FS = {"nfs", "nfs4", "9p", "afs", "ceph", "glusterfs", "lustre", "beegfs", "virtiofs", "afpfs", "webdav"}
 _SMB_FS = {"cifs", "smb3", "smbfs"}
 _FAT_FS = {"vfat", "msdos", "fat", "fat32", "exfat", "fuseblk-exfat"}
@@ -166,6 +174,11 @@ def classify(entry: MountEntry | None, path: str) -> Capabilities:
     return caps
 
 
+def _is_block_device(source: str) -> bool:
+    """Is this mount a disk (``/dev/sdb1``), not a program? (FUSE itself is ``/dev/fuse``.)"""
+    return source.startswith("/dev/") and not source.startswith(("/dev/fuse", "/dev/macfuse", "/dev/osxfuse"))
+
+
 def _classify(entry: MountEntry | None, path: str) -> Capabilities:
     if entry is None:
         return Capabilities(label="Local disk")
@@ -190,6 +203,17 @@ def _classify(entry: MountEntry | None, path: str) -> Capabilities:
             stable_inodes=fstype.startswith("nfs"),
             mtime_resolution_ns=SECOND_NS,
             max_parallel_reads=4,
+        )
+    unknown_fuse = (sub and sub not in _LOCAL_FUSE and "exfat" not in sub) or fstype in _MAC_FUSE
+    if unknown_fuse and not _is_block_device(entry.source):
+        name = entry.source if entry.source and not entry.source.startswith("/dev/") else sub or fstype
+        return base.with_(
+            label=f"Virtual/cloud drive ({name})",
+            virtual=True,
+            can_hardlink=False,
+            stable_inodes=False,
+            mtime_resolution_ns=SECOND_NS,
+            max_parallel_reads=2,
         )
     if fstype in _SMB_FS:
         return base.with_(
@@ -531,5 +555,6 @@ def capabilities_for_local_path(path: str, table: MountTable | None = None) -> t
     caps = classify(entry, os.path.abspath(path))
     if is_cloud_storage_path(os.path.abspath(path)):
         caps = caps.with_(virtual=True, label=f"Cloud storage ({caps.fstype or 'File Provider'})", can_hardlink=False,
-                          stable_inodes=False, mtime_resolution_ns=SECOND_NS, max_parallel_reads=2)
+                          stable_inodes=False, mtime_resolution_ns=SECOND_NS, max_parallel_reads=2,
+                          keeps_downloads=True)  # macOS puts a file that is read here on the disk and leaves it there
     return caps, entry.mount_point if entry else os.sep
